@@ -1,0 +1,90 @@
+// Copyright (c) Microsoft Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package suites embeds the declarative GPU certification suites and shell
+// scripts so standalone binaries such as certify can run offline or over SSH
+// without cloning the repository.
+package suites
+
+import (
+	"embed"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+//go:embed *.yaml scripts/*.sh
+var FS embed.FS
+
+// List returns the sorted short names of all embedded suites (e.g. "gpu-burnin").
+func List() ([]string, error) {
+	entries, err := fs.ReadDir(FS, ".")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded suites: %w", err)
+	}
+
+	var names []string
+
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+			continue
+		}
+
+		names = append(names, strings.TrimSuffix(e.Name(), ".yaml"))
+	}
+
+	slices.Sort(names)
+
+	return names, nil
+}
+
+// ReadSuite loads an embedded suite YAML by short name (e.g. "gpu-recurring")
+// or filename (e.g. "gpu-recurring.yaml").
+func ReadSuite(name string) ([]byte, error) {
+	file := strings.TrimSpace(name)
+	if !strings.HasSuffix(file, ".yaml") {
+		file += ".yaml"
+	}
+
+	data, err := FS.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("read embedded suite %q: %w", name, err)
+	}
+
+	return data, nil
+}
+
+// ExtractScripts writes all embedded certification scripts into destDir with
+// executable permissions so they can be bind-mounted read-only into stage
+// containers at /certification/scripts.
+func ExtractScripts(destDir string) error {
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return fmt.Errorf("create scripts dir %s: %w", destDir, err)
+	}
+
+	entries, err := fs.ReadDir(FS, "scripts")
+	if err != nil {
+		return fmt.Errorf("read embedded scripts: %w", err)
+	}
+
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+
+		raw, err := FS.ReadFile("scripts/" + e.Name())
+		if err != nil {
+			return fmt.Errorf("read embedded script %s: %w", e.Name(), err)
+		}
+
+		target := filepath.Join(destDir, e.Name())
+		if err := os.WriteFile(target, raw, 0o755); err != nil {
+			return fmt.Errorf("write script %s: %w", target, err)
+		}
+	}
+
+	return nil
+}
