@@ -31,6 +31,12 @@ var DefaultRuntimes = map[string]string{
 	"dcgm":    "nvcr.io/nvidia/cloud-native/dcgm@sha256:6f5d890a7784855476683295f4eaf51f6a3e1c29d056495b42bc8168dedd65da",
 }
 
+// TopologyConfig identifies multi-node topology-group fabric suites.
+type TopologyConfig struct {
+	LabelKey        string `json:"labelKey"`
+	MinParticipants int32  `json:"minParticipants,omitempty"`
+}
+
 // Config mirrors the declarative suite.yaml schema.
 type Config struct {
 	Name           string            `json:"name"`
@@ -41,6 +47,7 @@ type Config struct {
 	DefaultTimeout string            `json:"defaultTimeout,omitempty"`
 	GPUs           int               `json:"gpus,omitempty"`
 	Participants   int32             `json:"participants,omitempty"`
+	Topology       *TopologyConfig   `json:"topology,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	Stages         []StageConfig     `json:"stages,omitempty"`
 	Phases         []PhaseConfig     `json:"phases,omitempty"`
@@ -105,6 +112,8 @@ type LoadOptions struct {
 	Registry       string
 	Runtimes       []string // name=image overrides
 	Enable         []string // enabled requirement flags (e.g. certification-storage)
+	GPUType        string   // optional SKU profile (e.g. gb200, b200, h100)
+	ProductRegex   string   // optional EXPECTED_GPU_PRODUCT_REGEX injected into inventory stages
 	GPUs           int
 	GPUsSet        bool
 	StageFilter    []string // optional subset of stage names to run
@@ -116,9 +125,16 @@ type CompiledSuite struct {
 	Name         string          `json:"name"`
 	DisplayName  string          `json:"displayName"`
 	Source       string          `json:"source"`
+	GPUType      string          `json:"gpuType,omitempty"`
+	ExpectedGPUs int             `json:"expectedGPUs,omitempty"`
 	Participants int32           `json:"participants"`
 	ScriptsDir   string          `json:"scriptsDir,omitempty"` // non-empty if external file suite
 	Stages       []CompiledStage `json:"stages"`
+}
+
+// IsSingleNode reports whether the suite targets a single node.
+func (s *CompiledSuite) IsSingleNode() bool {
+	return s.Participants <= 1
 }
 
 // Dependency captures a parsed dependsOn edge.
@@ -346,11 +362,18 @@ func Compile(cfg *Config, source, externalDir string, opts LoadOptions) (*Compil
 		}
 	}
 
+	participants := max(1, cfg.Participants)
+	if cfg.Topology != nil {
+		participants = max(participants, max(2, cfg.Topology.MinParticipants))
+	}
+
 	return &CompiledSuite{
 		Name:         cfg.Name,
 		DisplayName:  cmp.Or(cfg.DisplayName, cfg.Name),
 		Source:       source,
-		Participants: max(1, cfg.Participants),
+		GPUType:      opts.GPUType,
+		ExpectedGPUs: suiteGPUs,
+		Participants: participants,
 		ScriptsDir:   scriptsDir,
 		Stages:       compiled,
 	}, nil
@@ -453,9 +476,15 @@ func compileStage(
 		gpus = *st.GPUs
 	}
 
-	env := make(map[string]string, len(cfg.Env)+len(st.Env))
+	env := make(map[string]string, len(cfg.Env)+len(st.Env)+1)
 	maps.Copy(env, cfg.Env)
 	maps.Copy(env, st.Env)
+
+	if opts.ProductRegex != "" {
+		if _, exists := env["EXPECTED_GPU_PRODUCT_REGEX"]; !exists {
+			env["EXPECTED_GPU_PRODUCT_REGEX"] = opts.ProductRegex
+		}
+	}
 
 	var deps []Dependency
 

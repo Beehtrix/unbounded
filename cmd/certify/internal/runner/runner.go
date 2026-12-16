@@ -62,18 +62,21 @@ type StageResult struct {
 // Summary is persisted continuously to <output-dir>/summary.json so operators
 // can inspect detached runs with `certify status <output-dir>`.
 type Summary struct {
-	RunID      string        `json:"runID"`
-	SuiteName  string        `json:"suiteName"`
-	Source     string        `json:"source"`
-	Hostname   string        `json:"hostname"`
-	Engine     string        `json:"engine"`
-	GPUDevices string        `json:"gpuDevices"`
-	GPUs       []host.GPU    `json:"gpus,omitempty"`
-	Status     string        `json:"status"` // Running, Passed, Failed, Canceled
-	StartedAt  time.Time     `json:"startedAt"`
-	FinishedAt *time.Time    `json:"finishedAt,omitempty"`
-	OutputDir  string        `json:"outputDir"`
-	Stages     []StageResult `json:"stages"`
+	RunID        string        `json:"runID"`
+	Mode         string        `json:"mode"` // single-node
+	SuiteName    string        `json:"suiteName"`
+	Source       string        `json:"source"`
+	Hostname     string        `json:"hostname"`
+	Engine       string        `json:"engine"`
+	GPUType      string        `json:"gpuType,omitempty"`
+	ExpectedGPUs int           `json:"expectedGPUs,omitempty"`
+	GPUDevices   string        `json:"gpuDevices"`
+	GPUs         []host.GPU    `json:"gpus,omitempty"`
+	Status       string        `json:"status"` // Running, Passed, Failed, Canceled
+	StartedAt    time.Time     `json:"startedAt"`
+	FinishedAt   *time.Time    `json:"finishedAt,omitempty"`
+	OutputDir    string        `json:"outputDir"`
+	Stages       []StageResult `json:"stages"`
 }
 
 // EventKind categorizes live execution callbacks.
@@ -97,15 +100,17 @@ type Event struct {
 	Summary    *Summary
 }
 
-// Options controls a local certification run.
+// Options controls a local single-node certification run.
 type Options struct {
-	Suite      *suite.CompiledSuite
-	Engine     engine.Engine
-	Inventory  *host.Inventory
-	GPUDevices string
-	OutputDir  string
-	PullAlways bool
-	OnEvent    func(Event)
+	Suite           *suite.CompiledSuite
+	Engine          engine.Engine
+	Inventory       *host.Inventory
+	GPUType         string
+	ExplicitGPUsSet bool
+	GPUDevices      string
+	OutputDir       string
+	PullAlways      bool
+	OnEvent         func(Event)
 }
 
 // Run executes every stage in opts.Suite sequentially (honoring dependsOn
@@ -164,17 +169,20 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	}
 
 	summary := &Summary{
-		RunID:      runID,
-		SuiteName:  opts.Suite.Name,
-		Source:     opts.Suite.Source,
-		Hostname:   hostname,
-		Engine:     opts.Engine.Name(),
-		GPUDevices: cmp.Or(opts.GPUDevices, "all"),
-		GPUs:       selectedGPUs,
-		Status:     "Running",
-		StartedAt:  now,
-		OutputDir:  outDir,
-		Stages:     make([]StageResult, len(opts.Suite.Stages)),
+		RunID:        runID,
+		Mode:         "single-node",
+		SuiteName:    opts.Suite.Name,
+		Source:       opts.Suite.Source,
+		Hostname:     hostname,
+		Engine:       opts.Engine.Name(),
+		GPUType:      cmp.Or(opts.GPUType, opts.Suite.GPUType),
+		ExpectedGPUs: opts.Suite.ExpectedGPUs,
+		GPUDevices:   cmp.Or(opts.GPUDevices, "all"),
+		GPUs:         selectedGPUs,
+		Status:       "Running",
+		StartedAt:    now,
+		OutputDir:    outDir,
+		Stages:       make([]StageResult, len(opts.Suite.Stages)),
 	}
 
 	for i, st := range opts.Suite.Stages {
@@ -335,13 +343,10 @@ func executeStage(
 	env["CERTIFICATION_PARTICIPANT_ROLE"] = "Candidate"
 
 	gpuCount := st.GPUs
-	if len(selectedGPUs) > 0 && (gpuCount == 0 || gpuCount > len(selectedGPUs)) {
-		// When running on a node with fewer GPUs than the suite default (e.g. 4x GB200
-		// or 3 idle GPUs on an 8-GPU suite template), align with visible GPUs unless
-		// the stage explicitly requests 0 GPUs.
-		if st.GPUs > 0 {
-			gpuCount = len(selectedGPUs)
-		}
+	if !opts.ExplicitGPUsSet && len(selectedGPUs) > 0 && st.GPUs > 0 {
+		// When --gpus was not explicitly pinned, align expected GPU count with
+		// the selected host GPUs (e.g. 4 GPUs on GB200 or a 2-GPU subset).
+		gpuCount = len(selectedGPUs)
 	}
 
 	if gpuCount > 0 {

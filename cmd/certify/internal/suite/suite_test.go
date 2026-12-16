@@ -61,6 +61,37 @@ func TestRegistryAndRuntimeOverrides(t *testing.T) {
 	}
 }
 
+func TestGPUTypeProfileAndSingleNodeScope(t *testing.T) {
+	t.Parallel()
+
+	gb200, err := Load("gpu-burnin", LoadOptions{
+		GPUType:      "gb200",
+		ProductRegex: "GB200",
+		GPUs:         4,
+		GPUsSet:      true,
+	})
+	if err != nil {
+		t.Fatalf("Load(gpu-burnin, gb200/4) error = %v", err)
+	}
+
+	if !gb200.IsSingleNode() || gb200.ExpectedGPUs != 4 || gb200.GPUType != "gb200" {
+		t.Fatalf("unexpected gb200 compiled metadata: %+v", gb200)
+	}
+
+	if gb200.Stages[0].GPUs != 4 || gb200.Stages[0].Env["EXPECTED_GPU_PRODUCT_REGEX"] != "GB200" {
+		t.Fatalf("expected stage 0 to pin 4 GB200 GPUs, got gpus=%d env=%v", gb200.Stages[0].GPUs, gb200.Stages[0].Env)
+	}
+
+	fabric, err := Load("gpu-fabric", LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load(gpu-fabric) error = %v", err)
+	}
+
+	if fabric.IsSingleNode() {
+		t.Fatalf("expected gpu-fabric to be marked multi-node (participants=%d)", fabric.Participants)
+	}
+}
+
 func TestEvaluateAssertions(t *testing.T) {
 	t.Parallel()
 

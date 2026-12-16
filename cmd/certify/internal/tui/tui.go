@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package tui renders both an interactive ANSI terminal dashboard (using
-// golang.org/x/term) and clean non-TTY console output / scorecards for certify.
+// Package tui renders an interactive ANSI single-node GPU pre-certification TUI
+// (using golang.org/x/term) as well as clean non-TTY console output and
+// scorecards for certify.
 package tui
 
 import (
@@ -27,13 +28,31 @@ import (
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// SuiteChoice describes an embedded suite in the interactive launcher.
+// SuiteChoice describes an embedded single-node suite in the interactive launcher.
 type SuiteChoice struct {
 	Name        string
 	DisplayName string
+	Estimate    string
+	Summary     string
 	Stages      []string
-	Description string
 }
+
+// LaunchConfig captures the interactive TUI launcher selections.
+type LaunchConfig struct {
+	Suite      string
+	GPUType    string
+	GPUs       int
+	GPUsSet    bool
+	GPUDevices string
+}
+
+type viewMode int
+
+const (
+	viewDetail viewMode = iota
+	viewSummary
+	viewLogs
+)
 
 // IsTTY reports whether f is connected to an interactive terminal.
 func IsTTY(f *os.File) bool {
@@ -50,18 +69,25 @@ func writeOut(w io.Writer, s string) {
 	}
 }
 
-// SelectSuite opens a full-screen two-pane keyboard picker on stdin/stdout to
-// choose a certification suite when `certify` is launched interactively.
-func SelectSuite(choices []SuiteChoice, inv *host.Inventory, engineName, gpuDevices string) (string, error) {
+// ConfigureAndSelect opens a full-screen interactive launcher for single-node
+// GPU pre-certification where the operator selects the suite, GPU type
+// (e.g. gb200, b200, h100), GPU count (e.g. 4, 8), and target devices while
+// previewing the exact equivalent CLI command.
+func ConfigureAndSelect(
+	choices []SuiteChoice,
+	inv *host.Inventory,
+	engineName string,
+	initial LaunchConfig,
+) (LaunchConfig, error) {
 	if len(choices) == 0 {
-		return "", fmt.Errorf("no embedded suites available")
+		return LaunchConfig{}, fmt.Errorf("no embedded single-node suites available")
 	}
 
 	inFD := int(os.Stdin.Fd())
 
 	oldState, err := term.MakeRaw(inFD)
 	if err != nil {
-		return "", fmt.Errorf("enable raw terminal: %w", err)
+		return LaunchConfig{}, fmt.Errorf("enable raw terminal: %w", err)
 	}
 
 	defer func() {
@@ -72,60 +98,156 @@ func SelectSuite(choices []SuiteChoice, inv *host.Inventory, engineName, gpuDevi
 
 	writeOut(os.Stdout, "\x1b[?1049h\x1b[?25l")
 
-	selected := 0
+	// Build selectable GPU types: detected profile first (or auto), then all supported profiles.
+	gpuTypes := append([]string{"auto"}, host.SupportedGPUTypes()...)
+
+	typeIdx := 0
+
+	if initial.GPUType != "" && !strings.EqualFold(initial.GPUType, "auto") {
+		if idx := slices.Index(gpuTypes, strings.ToLower(initial.GPUType)); idx >= 0 {
+			typeIdx = idx
+		}
+	} else if detected, ok := inv.DetectProfile(); ok {
+		if idx := slices.Index(gpuTypes, detected.Type); idx >= 0 {
+			typeIdx = idx
+		}
+	}
+
+	// Build selectable GPU counts.
+	gpuCounts := []int{4, 8, 2, 1}
+	countIdx := 0
+
+	desiredCount := initial.GPUs
+	if desiredCount <= 0 {
+		if gpuTypes[typeIdx] != "auto" {
+			if p, pErr := host.LookupProfile(gpuTypes[typeIdx]); pErr == nil {
+				desiredCount = p.DefaultGPUs
+			}
+		} else if inv != nil && len(inv.GPUs) > 0 {
+			desiredCount = len(inv.GPUs)
+		}
+	}
+
+	if desiredCount > 0 {
+		if idx := slices.Index(gpuCounts, desiredCount); idx >= 0 {
+			countIdx = idx
+		} else {
+			gpuCounts = append([]int{desiredCount}, gpuCounts...)
+			countIdx = 0
+		}
+	}
+
+	// Build selectable device modes ("all" + detected idle subset if some GPUs are busy).
+	deviceModes := []string{"all"}
+
+	if inv != nil {
+		if idle := inv.IdleDeviceSpec(); idle != "" && len(inv.Apps) > 0 {
+			deviceModes = append(deviceModes, idle)
+		}
+	}
+
+	devIdx := 0
+
+	if initial.GPUDevices != "" && !strings.EqualFold(initial.GPUDevices, "all") {
+		if idx := slices.Index(deviceModes, initial.GPUDevices); idx >= 0 {
+			devIdx = idx
+		} else {
+			deviceModes = append(deviceModes, initial.GPUDevices)
+			devIdx = len(deviceModes) - 1
+		}
+	}
+
+	selectedSuite := 0
+
+	if initial.Suite != "" {
+		for i, c := range choices {
+			if c.Name == initial.Suite {
+				selectedSuite = i
+
+				break
+			}
+		}
+	}
+
+	buildCLICommand := func() string {
+		parts := []string{"certify run", "--suite", choices[selectedSuite].Name}
+		if gpuTypes[typeIdx] != "auto" {
+			parts = append(parts, "--gpu-type", gpuTypes[typeIdx])
+		}
+
+		parts = append(parts, "--gpus", fmt.Sprintf("%d", gpuCounts[countIdx]))
+		if deviceModes[devIdx] != "all" {
+			parts = append(parts, "--gpu-devices", deviceModes[devIdx])
+		}
+
+		return strings.Join(parts, " ")
+	}
 
 	render := func() {
 		w, h, szErr := term.GetSize(int(os.Stdout.Fd()))
-		if szErr != nil || w < 50 || h < 14 {
-			w, h = 100, 28
+		if szErr != nil || w < 60 || h < 16 {
+			w, h = 104, 30
 		}
 
 		cBorder := color.New(color.FgHiBlack)
 		cTitle := color.New(color.Bold, color.FgHiCyan)
 		cBold := color.New(color.Bold, color.FgHiWhite)
 		cDim := color.New(color.FgHiBlack)
+		cAccent := color.New(color.Bold, color.FgHiYellow)
 
 		var b strings.Builder
 
 		b.WriteString("\x1b[H")
 
-		// Header box
-		topLine := fmt.Sprintf(" %s  %s │ %s │ %s",
-			cTitle.Sprint("UNBOUNDED CERTIFY"),
+		// Header box explicitly establishing Single-Node GPU Pre-Certification.
+		topLine := fmt.Sprintf(" %s  │  %s  │  %s",
+			cTitle.Sprint("UNBOUNDED SINGLE-NODE GPU PRE-CERTIFICATION"),
 			cBold.Sprint(hostSummary(inv)),
-			gpuSummary(inv, gpuDevices),
-			cDim.Sprint("engine: "+engineName),
+			cDim.Sprint(engineName),
 		)
 		writeBoxLine(&b, cBorder.Sprint("╭"+strings.Repeat("─", max(2, w-2))+"╮"))
 		writeBoxLine(&b, cBorder.Sprint("│")+padRightANSI(truncateANSI(topLine, w-2), w-2)+cBorder.Sprint("│"))
 		writeBoxLine(&b, cBorder.Sprint("╰"+strings.Repeat("─", max(2, w-2))+"╯"))
 
-		bodyH := max(6, h-5)
-		leftW := min(36, max(24, w*38/100))
+		bodyH := max(8, h-6)
+		leftW := min(38, max(28, w*40/100))
 		rightW := max(20, w-leftW-3)
 
 		var leftRows []string
 
-		leftRows = append(leftRows, cBold.Sprint(" SUITES"))
+		leftRows = append(leftRows, cBold.Sprint(" 1. SINGLE-NODE SUITE"))
 		leftRows = append(leftRows, cBorder.Sprint(" "+strings.Repeat("─", max(4, leftW-2))))
 
 		for i, c := range choices {
 			prefix := "   "
 			nameStyle := color.New(color.FgWhite)
 
-			if i == selected {
+			if i == selectedSuite {
 				prefix = color.New(color.Bold, color.FgHiCyan).Sprint(" ▸ ")
 				nameStyle = color.New(color.Bold, color.FgHiCyan)
 			}
 
-			countTag := cDim.Sprintf("%2d", len(c.Stages))
-			nameW := max(10, leftW-8)
-			leftRows = append(leftRows, fmt.Sprintf("%s%s %s", prefix, padRightANSI(nameStyle.Sprint(truncate(c.Name, nameW)), nameW), countTag))
+			meta := cDim.Sprintf("%2d stg %5s", len(c.Stages), c.Estimate)
+			nameW := max(10, leftW-16)
+			leftRows = append(leftRows, fmt.Sprintf("%s%s %s", prefix, padRightANSI(nameStyle.Sprint(truncate(c.Name, nameW)), nameW), meta))
 		}
+
+		leftRows = append(leftRows, "")
+		leftRows = append(leftRows, cBold.Sprint(" 2. HARDWARE CONFIG"))
+		leftRows = append(leftRows, cBorder.Sprint(" "+strings.Repeat("─", max(4, leftW-2))))
+
+		typeLabel := gpuTypes[typeIdx]
+		if p, pErr := host.LookupProfile(typeLabel); pErr == nil {
+			typeLabel = fmt.Sprintf("%s (%s)", p.Type, p.HostArch)
+		}
+
+		leftRows = append(leftRows, fmt.Sprintf("  %s Type    : %s", cAccent.Sprint("[t]"), cBold.Sprint(typeLabel)))
+		leftRows = append(leftRows, fmt.Sprintf("  %s GPUs    : %s", cAccent.Sprint("[g]"), cBold.Sprintf("%d", gpuCounts[countIdx])))
+		leftRows = append(leftRows, fmt.Sprintf("  %s Devices : %s", cAccent.Sprint("[d]"), cBold.Sprint(deviceModes[devIdx])))
 
 		if inv != nil && len(inv.GPUs) > 0 {
 			leftRows = append(leftRows, "")
-			leftRows = append(leftRows, cBold.Sprint(" HOST GPUS"))
+			leftRows = append(leftRows, cBold.Sprint(" DETECTED HOST GPUS"))
 			leftRows = append(leftRows, cBorder.Sprint(" "+strings.Repeat("─", max(4, leftW-2))))
 
 			busyByUUID := make(map[string]host.ComputeApp, len(inv.Apps))
@@ -136,21 +258,26 @@ func SelectSuite(choices []SuiteChoice, inv *host.Inventory, engineName, gpuDevi
 			for _, g := range inv.GPUs {
 				tag := color.New(color.FgGreen).Sprint("idle")
 				if app, busy := busyByUUID[g.UUID]; busy {
-					tag = color.New(color.FgYellow).Sprintf("busy(%s)", truncate(shortProc(app.ProcessName), 10))
+					tag = color.New(color.FgYellow).Sprintf("busy(%s)", truncate(shortProc(app.ProcessName), 9))
 				}
 
-				leftRows = append(leftRows, fmt.Sprintf("  GPU %d %s %s", g.Index, cDim.Sprint(shortGPUName(g.Name)), tag))
+				leftRows = append(leftRows, fmt.Sprintf("  GPU %d %-6s %s", g.Index, shortGPUName(g.Name), tag))
 			}
 		}
 
-		cur := choices[selected]
+		cur := choices[selectedSuite]
 
 		var rightRows []string
 
 		rightRows = append(rightRows, cTitle.Sprint(" "+truncate(cur.Name, rightW-1)))
-		rightRows = append(rightRows, " "+truncate(cur.DisplayName, rightW-1))
+		if cur.Summary != "" {
+			for _, line := range wrapText(cur.Summary, max(16, rightW-2)) {
+				rightRows = append(rightRows, " "+line)
+			}
+		}
+
 		rightRows = append(rightRows, cBorder.Sprint(" "+strings.Repeat("─", max(4, rightW-2))))
-		rightRows = append(rightRows, cBold.Sprintf(" Stages (%d):", len(cur.Stages)))
+		rightRows = append(rightRows, cBold.Sprintf(" Stages (%d · est. %s):", len(cur.Stages), cur.Estimate))
 
 		for i, st := range cur.Stages {
 			if len(rightRows) >= bodyH-1 {
@@ -159,7 +286,14 @@ func SelectSuite(choices []SuiteChoice, inv *host.Inventory, engineName, gpuDevi
 				break
 			}
 
-			rightRows = append(rightRows, fmt.Sprintf("   %2d. %s", i+1, truncate(st, max(8, rightW-8))))
+			desc := stageDescription(st)
+			line := fmt.Sprintf("   %2d. %s", i+1, st)
+
+			if desc != "" && rightW > 46 {
+				line = fmt.Sprintf("   %2d. %-20s %s", i+1, truncate(st, 20), cDim.Sprint(truncate(desc, max(8, rightW-29))))
+			}
+
+			rightRows = append(rightRows, line)
 		}
 
 		for row := range bodyH {
@@ -176,8 +310,11 @@ func SelectSuite(choices []SuiteChoice, inv *host.Inventory, engineName, gpuDevi
 			writeBoxLine(&b, padRightANSI(truncateANSI(lt, leftW), leftW)+cBorder.Sprint(" │ ")+truncateANSI(rt, rightW))
 		}
 
+		// Live CLI command preview bar + keybar
+		cmdLine := fmt.Sprintf(" %s %s", cDim.Sprint("CLI:"), color.New(color.FgGreen).Sprint(buildCLICommand()))
 		writeBoxLine(&b, cBorder.Sprint(strings.Repeat("─", w)))
-		writeLastLine(&b, cDim.Sprint(truncate(" ↑/↓ or j/k select suite  ·  Enter launch  ·  q quit", w)))
+		writeBoxLine(&b, truncateANSI(cmdLine, w))
+		writeLastLine(&b, cDim.Sprint(truncate(" ↑/↓ suite  ·  t GPU type  ·  g GPU count  ·  d devices  ·  Enter start  ·  q quit", w)))
 		writeOut(os.Stdout, b.String())
 	}
 
@@ -188,18 +325,36 @@ func SelectSuite(choices []SuiteChoice, inv *host.Inventory, engineName, gpuDevi
 	for {
 		n, rErr := os.Stdin.Read(buf)
 		if rErr != nil || n == 0 {
-			return "", fmt.Errorf("canceled")
+			return LaunchConfig{}, fmt.Errorf("canceled")
 		}
 
 		switch {
 		case buf[0] == 'q' || buf[0] == 3 || (buf[0] == 27 && n == 1):
-			return "", fmt.Errorf("canceled")
+			return LaunchConfig{}, fmt.Errorf("canceled")
 		case buf[0] == '\r' || buf[0] == '\n':
-			return choices[selected].Name, nil
+			return LaunchConfig{
+				Suite:      choices[selectedSuite].Name,
+				GPUType:    gpuTypes[typeIdx],
+				GPUs:       gpuCounts[countIdx],
+				GPUsSet:    true,
+				GPUDevices: deviceModes[devIdx],
+			}, nil
 		case buf[0] == 'j' || (n == 3 && buf[0] == 27 && buf[1] == '[' && buf[2] == 'B'):
-			selected = (selected + 1) % len(choices)
+			selectedSuite = (selectedSuite + 1) % len(choices)
 		case buf[0] == 'k' || (n == 3 && buf[0] == 27 && buf[1] == '[' && buf[2] == 'A'):
-			selected = (selected - 1 + len(choices)) % len(choices)
+			selectedSuite = (selectedSuite - 1 + len(choices)) % len(choices)
+		case buf[0] == 't':
+			typeIdx = (typeIdx + 1) % len(gpuTypes)
+			// Auto-sync default GPU count for the newly picked GPU type (e.g. 4 for gb200, 8 for b200).
+			if p, pErr := host.LookupProfile(gpuTypes[typeIdx]); pErr == nil {
+				if idx := slices.Index(gpuCounts, p.DefaultGPUs); idx >= 0 {
+					countIdx = idx
+				}
+			}
+		case buf[0] == 'g':
+			countIdx = (countIdx + 1) % len(gpuCounts)
+		case buf[0] == 'd':
+			devIdx = (devIdx + 1) % len(deviceModes)
 		}
 
 		render()
@@ -212,6 +367,7 @@ type Dashboard struct {
 	suite        *suite.CompiledSuite
 	inv          *host.Inventory
 	engineName   string
+	gpuType      string
 	gpuDevices   string
 	startedAt    time.Time
 	finishedAt   *time.Time
@@ -220,7 +376,8 @@ type Dashboard struct {
 	logs         [][]string
 	selected     int
 	active       int
-	scrollOffset int
+	mode         viewMode
+	logScroll    int
 	followActive bool
 	spinIdx      int
 	runDone      bool
@@ -233,11 +390,11 @@ type Dashboard struct {
 	out          io.Writer
 }
 
-// NewDashboard creates a TUI dashboard bound to a compiled suite.
+// NewDashboard creates a TUI dashboard bound to a compiled single-node suite.
 func NewDashboard(
 	s *suite.CompiledSuite,
 	inv *host.Inventory,
-	engineName, gpuDevices string,
+	engineName, gpuType, gpuDevices string,
 	cancel context.CancelFunc,
 ) *Dashboard {
 	stages := make([]runner.StageResult, len(s.Stages))
@@ -258,11 +415,13 @@ func NewDashboard(
 		suite:        s,
 		inv:          inv,
 		engineName:   engineName,
+		gpuType:      cmp.Or(gpuType, s.GPUType),
 		gpuDevices:   cmp.Or(gpuDevices, "all"),
 		startedAt:    time.Now(),
 		runStatus:    "Running",
 		stages:       stages,
 		logs:         logs,
+		mode:         viewDetail,
 		followActive: true,
 		cancelRun:    cancel,
 		stopCh:       make(chan struct{}),
@@ -290,14 +449,26 @@ func (d *Dashboard) Start() error {
 	return nil
 }
 
-// MarkFinished updates the header with the final suite status so the user can
-// browse completed stage logs and metrics before pressing Enter or q.
+// MarkFinished updates the dashboard with the final suite verdict. If any stage
+// failed, it automatically focuses the first failed stage so the operator sees
+// the root failure immediately instead of a passing trailing stage.
 func (d *Dashboard) MarkFinished(status string) {
 	d.mu.Lock()
 	now := time.Now()
 	d.finishedAt = &now
 	d.runStatus = status
 	d.runDone = true
+	d.followActive = false
+
+	for i, st := range d.stages {
+		if st.State == runner.StateFailed || st.State == runner.StateError {
+			d.selected = i
+			d.mode = viewDetail
+
+			break
+		}
+	}
+
 	d.mu.Unlock()
 
 	d.render()
@@ -347,7 +518,7 @@ func (d *Dashboard) HandleEvent(ev runner.Event) {
 			d.active = ev.StageIndex
 			if d.followActive {
 				d.selected = ev.StageIndex
-				d.scrollOffset = 0
+				d.logScroll = 0
 			}
 		}
 
@@ -431,23 +602,46 @@ func (d *Dashboard) inputLoop() {
 			signalExit()
 
 			return
+		case buf[0] == 's' || buf[0] == '\t':
+			if d.mode == viewSummary {
+				d.mode = viewDetail
+			} else {
+				d.mode = viewSummary
+			}
+		case buf[0] == 'l':
+			if d.mode == viewLogs {
+				d.mode = viewDetail
+			} else {
+				d.mode = viewLogs
+				d.logScroll = 0
+			}
 		case buf[0] == 'f':
 			d.followActive = !d.followActive
 			if d.followActive {
 				d.selected = d.active
-				d.scrollOffset = 0
+				d.logScroll = 0
 			}
 		case buf[0] == 'j' || (n == 3 && buf[0] == 27 && buf[1] == '[' && buf[2] == 'B'):
-			d.followActive = false
-			if d.selected < len(d.stages)-1 {
-				d.selected++
-				d.scrollOffset = 0
+			if d.mode == viewLogs {
+				if d.logScroll > 0 {
+					d.logScroll--
+				}
+			} else {
+				d.followActive = false
+				if d.selected < len(d.stages)-1 {
+					d.selected++
+					d.logScroll = 0
+				}
 			}
 		case buf[0] == 'k' || (n == 3 && buf[0] == 27 && buf[1] == '[' && buf[2] == 'A'):
-			d.followActive = false
-			if d.selected > 0 {
-				d.selected--
-				d.scrollOffset = 0
+			if d.mode == viewLogs {
+				d.logScroll++
+			} else {
+				d.followActive = false
+				if d.selected > 0 {
+					d.selected--
+					d.logScroll = 0
+				}
 			}
 		}
 
@@ -465,8 +659,8 @@ func (d *Dashboard) render() {
 	}
 
 	w, h, err := term.GetSize(int(os.Stdout.Fd()))
-	if err != nil || w < 50 || h < 14 {
-		w, h = 110, 30
+	if err != nil || w < 56 || h < 14 {
+		w, h = 104, 30
 	}
 
 	completed, passed, failed := 0, 0, 0
@@ -484,9 +678,9 @@ func (d *Dashboard) render() {
 		}
 	}
 
-	elapsed := time.Since(d.startedAt).Round(time.Second)
+	elapsed := time.Since(d.startedAt)
 	if d.finishedAt != nil {
-		elapsed = d.finishedAt.Sub(d.startedAt).Round(100 * time.Millisecond)
+		elapsed = d.finishedAt.Sub(d.startedAt)
 	}
 
 	cBorder := color.New(color.FgHiBlack)
@@ -498,13 +692,12 @@ func (d *Dashboard) render() {
 
 	b.WriteString("\x1b[H")
 
-	// Top rounded header box (4 lines) + bodyH + footer (2 lines) == exact h lines (no scroll!).
-	header1 := fmt.Sprintf(" %s %s │ %s │ %s │ %s",
-		cTitle.Sprint("CERTIFY"),
+	hwTag := gpuSummary(d.inv, d.gpuType, d.gpuDevices)
+	header1 := fmt.Sprintf(" %s │ %s │ %s │ %s",
+		cTitle.Sprint("SINGLE-NODE PRE-CERT"),
 		cBold.Sprint(d.suite.Name),
 		hostSummary(d.inv),
-		gpuSummary(d.inv, d.gpuDevices),
-		d.engineName,
+		hwTag,
 	)
 
 	barWidth := min(22, max(10, w/5))
@@ -522,12 +715,13 @@ func (d *Dashboard) render() {
 	}
 
 	bar := barColor.Sprint(strings.Repeat("█", filled)) + cDim.Sprint(strings.Repeat("░", barWidth-filled))
-	header2 := fmt.Sprintf(" [%s] %d/%d  %s %s │ %s │ %s",
+	header2 := fmt.Sprintf(" [%s] %d/%d  %s %s │ %s │ %s │ %s",
 		bar, completed, len(d.stages),
 		color.New(color.FgGreen).Sprintf("%d✓", passed),
 		color.New(color.FgRed).Sprintf("%d✗", failed),
 		colorStatus(d.runStatus),
-		elapsed,
+		formatDuration(elapsed),
+		cDim.Sprint(d.engineName),
 	)
 
 	writeBoxLine(&b, cBorder.Sprint("╭"+strings.Repeat("─", max(2, w-2))+"╮"))
@@ -535,53 +729,83 @@ func (d *Dashboard) render() {
 	writeBoxLine(&b, cBorder.Sprint("│")+padRightANSI(truncateANSI(header2, w-2), w-2)+cBorder.Sprint("│"))
 	writeBoxLine(&b, cBorder.Sprint("╰"+strings.Repeat("─", max(2, w-2))+"╯"))
 
-	leftW := min(40, max(26, w*38/100))
-	rightW := max(20, w-leftW-3)
 	bodyH := max(6, h-6)
 
-	// Scroll window for left stage list when suite has many stages (e.g. gpu-extended 20 stages)
-	listStart := 0
-	visibleStageSlots := max(1, bodyH-2)
+	switch d.mode {
+	case viewSummary:
+		rows := d.buildSummaryView(w, bodyH)
+		for row := range bodyH {
+			line := ""
+			if row < len(rows) {
+				line = rows[row]
+			}
 
-	if d.selected >= visibleStageSlots {
-		listStart = d.selected - visibleStageSlots + 1
-	}
+			writeBoxLine(&b, truncateANSI(line, w))
+		}
+	case viewLogs:
+		rows := d.buildFullLogsView(d.stages[d.selected], d.logs[d.selected], w, bodyH)
+		for row := range bodyH {
+			line := ""
+			if row < len(rows) {
+				line = rows[row]
+			}
 
-	var leftLines []string
+			writeBoxLine(&b, truncateANSI(line, w))
+		}
+	default:
+		leftW := min(38, max(26, w*38/100))
+		rightW := max(20, w-leftW-3)
 
-	leftLines = append(leftLines, cBold.Sprintf(" STAGES (%d/%d)", completed, len(d.stages)))
-	leftLines = append(leftLines, cBorder.Sprint(" "+strings.Repeat("─", max(4, leftW-2))))
+		listStart := 0
+		visibleStageSlots := max(1, bodyH-2)
 
-	for i := listStart; i < len(d.stages) && len(leftLines) < bodyH; i++ {
-		leftLines = append(leftLines, d.formatStageRow(i, d.stages[i], leftW))
-	}
-
-	sel := d.stages[d.selected]
-	rightLines := d.buildRightPane(sel, d.logs[d.selected], rightW, bodyH)
-
-	for row := range bodyH {
-		leftText := ""
-		if row < len(leftLines) {
-			leftText = leftLines[row]
+		if d.selected >= visibleStageSlots {
+			listStart = d.selected - visibleStageSlots + 1
 		}
 
-		rightText := ""
-		if row < len(rightLines) {
-			rightText = rightLines[row]
+		var leftLines []string
+
+		leftLines = append(leftLines, cBold.Sprintf(" STAGES (%d/%d)", completed, len(d.stages)))
+		leftLines = append(leftLines, cBorder.Sprint(" "+strings.Repeat("─", max(4, leftW-2))))
+
+		for i := listStart; i < len(d.stages) && len(leftLines) < bodyH; i++ {
+			leftLines = append(leftLines, d.formatStageRow(i, d.stages[i], leftW))
 		}
 
-		writeBoxLine(&b, padRightANSI(truncateANSI(leftText, leftW), leftW)+cBorder.Sprint(" │ ")+truncateANSI(rightText, rightW))
+		sel := d.stages[d.selected]
+		rightLines := d.buildStageDetailPane(sel, d.logs[d.selected], rightW, bodyH)
+
+		for row := range bodyH {
+			leftText := ""
+			if row < len(leftLines) {
+				leftText = leftLines[row]
+			}
+
+			rightText := ""
+			if row < len(rightLines) {
+				rightText = rightLines[row]
+			}
+
+			writeBoxLine(&b, padRightANSI(truncateANSI(leftText, leftW), leftW)+cBorder.Sprint(" │ ")+truncateANSI(rightText, rightW))
+		}
 	}
 
-	// Footer (no trailing newline on last row so row 1 never scrolls off!)
 	followTag := "off"
 	if d.followActive {
 		followTag = "on"
 	}
 
-	footer := fmt.Sprintf(" ↑/↓ or j/k inspect stage  ·  f follow active (%s)  ·  q / Ctrl+C cancel", followTag)
-	if d.runDone {
-		footer = fmt.Sprintf(" Run %s  ·  ↑/↓ or j/k inspect stages  ·  Enter or q exit to summary", d.runStatus)
+	var footer string
+
+	switch {
+	case d.mode == viewLogs:
+		footer = fmt.Sprintf(" RAW LOGS: %s  ·  ↑/↓ scroll  ·  l back to detail  ·  s summary", d.stages[d.selected].Name)
+	case d.mode == viewSummary:
+		footer = " SCORECARD OVERVIEW  ·  s / Tab stage detail  ·  l raw logs  ·  Enter/q exit"
+	case d.runDone:
+		footer = fmt.Sprintf(" Run %s  ·  ↑/↓ stage  ·  s scorecard  ·  l raw logs  ·  Enter/q exit", d.runStatus)
+	default:
+		footer = fmt.Sprintf(" ↑/↓ stage  ·  s scorecard  ·  l logs  ·  f follow(%s)  ·  q cancel", followTag)
 	}
 
 	writeBoxLine(&b, cBorder.Sprint(strings.Repeat("─", w)))
@@ -607,7 +831,7 @@ func (d *Dashboard) formatStageRow(idx int, st runner.StageResult, maxW int) str
 	return fmt.Sprintf("%s%s %s %6s", cursor, badge, padRightANSI(nameStyle.Sprint(name), nameMax), dur)
 }
 
-func (d *Dashboard) buildRightPane(st runner.StageResult, logs []string, maxW, maxH int) []string {
+func (d *Dashboard) buildStageDetailPane(st runner.StageResult, logs []string, maxW, maxH int) []string {
 	cBold := color.New(color.Bold, color.FgHiWhite)
 	cCyan := color.New(color.FgCyan)
 	cDim := color.New(color.FgHiBlack)
@@ -615,29 +839,35 @@ func (d *Dashboard) buildRightPane(st runner.StageResult, logs []string, maxW, m
 	var lines []string
 
 	lines = append(lines, cBold.Sprint(truncate(st.DisplayName, maxW)))
-	lines = append(lines, cDim.Sprint("image: "+truncate(shortImage(st.Image), max(8, maxW-7))))
 
-	statusLine := fmt.Sprintf("state: %s", stateText(st.State))
-	if st.Reason != "" {
-		statusLine += cDim.Sprint(" (" + st.Reason + ")")
+	if desc := stageDescription(st.Name); desc != "" {
+		for _, dl := range wrapText(desc, maxW) {
+			lines = append(lines, cDim.Sprint(dl))
+		}
 	}
 
-	lines = append(lines, statusLine)
+	lines = append(lines, cDim.Sprint(strings.Repeat("─", min(maxW, 64))))
+
+	verdictLine := fmt.Sprintf("Status:   %s", stateText(st.State))
+	if st.Reason != "" {
+		verdictLine += "  " + cDim.Sprint("("+st.Reason+")")
+	}
+
+	lines = append(lines, verdictLine)
+	lines = append(lines, fmt.Sprintf("Duration: %s   %s", stageDuration(st), cDim.Sprint(shortImage(st.Image))))
 
 	if len(st.Measurements) > 0 {
-		lines = append(lines, cCyan.Sprint("measurements:"))
+		lines = append(lines, "")
+		lines = append(lines, cCyan.Sprint("Results:"))
 
-		for _, k := range slices.Sorted(maps.Keys(st.Measurements)) {
-			if k == "visibleDevices" || k == "coveredDevices" || k == "scriptResult" {
-				continue
-			}
-
-			lines = append(lines, fmt.Sprintf("  %-26s %v", truncate(k, 26), st.Measurements[k]))
+		for _, item := range formatMeasurements(st.Measurements) {
+			lines = append(lines, fmt.Sprintf("  %-22s %s", item.label, cBold.Sprint(item.value)))
 		}
 	}
 
 	if len(st.Assertions) > 0 {
-		lines = append(lines, cCyan.Sprint("assertions:"))
+		lines = append(lines, "")
+		lines = append(lines, cCyan.Sprint("Checks:"))
 
 		for _, a := range st.Assertions {
 			mark := color.New(color.FgGreen).Sprint("✓")
@@ -650,22 +880,84 @@ func (d *Dashboard) buildRightPane(st runner.StageResult, logs []string, maxW, m
 				msg += ": " + a.Message
 			}
 
-			lines = append(lines, mark+" "+truncate(msg, max(8, maxW-2)))
+			lines = append(lines, "  "+mark+" "+truncate(msg, max(8, maxW-4)))
 		}
 	}
 
-	lines = append(lines, cDim.Sprint(strings.Repeat("┄", min(maxW, 64))))
-	lines = append(lines, cCyan.Sprint("logs:"))
+	// Show only concise meaningful log lines (filter out wide nccl-tests numeric tables
+	// and ctr layer progress trees; press 'l' for full raw logs).
+	if remaining := maxH - len(lines) - 2; remaining >= 2 {
+		filtered := meaningfulLogLines(logs)
+		if len(filtered) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, cCyan.Sprint("Recent Output:")+" "+cDim.Sprint("(press 'l' for full logs)"))
 
-	logSlots := max(1, maxH-len(lines))
-	start := max(0, len(logs)-logSlots)
-
-	for _, l := range logs[start:] {
-		lines = append(lines, truncate(sanitizeLine(l), maxW))
+			start := max(0, len(filtered)-remaining)
+			for _, fl := range filtered[start:] {
+				lines = append(lines, "  "+truncate(fl, max(8, maxW-2)))
+			}
+		} else if len(logs) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, cDim.Sprintf("(%d raw log lines captured - press 'l' to view)", len(logs)))
+		}
 	}
 
 	if len(lines) > maxH {
 		lines = lines[:maxH]
+	}
+
+	return lines
+}
+
+func (d *Dashboard) buildSummaryView(w, maxH int) []string {
+	cBold := color.New(color.Bold, color.FgHiWhite)
+	cDim := color.New(color.FgHiBlack)
+
+	var lines []string
+
+	lines = append(lines, cBold.Sprint(" SINGLE-NODE PRE-CERTIFICATION SCORECARD"))
+	lines = append(lines, cDim.Sprint(" "+strings.Repeat("─", max(4, w-2))))
+	lines = append(lines, fmt.Sprintf(" %-22s %-6s %-8s %s", "STAGE", "STATE", "TIME", "HEADLINE RESULT"))
+	lines = append(lines, cDim.Sprint(" "+strings.Repeat("─", max(4, w-2))))
+
+	for i, st := range d.stages {
+		if len(lines) >= maxH {
+			break
+		}
+
+		prefix := " "
+		if i == d.selected {
+			prefix = color.New(color.Bold, color.FgHiCyan).Sprint("▸")
+		}
+
+		badge := stateBadge(st.State, spinnerFrames[d.spinIdx])
+		headline := stageHeadline(st)
+		lines = append(lines, fmt.Sprintf("%s%-22s %s  %-7s %s",
+			prefix, truncate(st.Name, 22), badge, stageDuration(st), truncate(headline, max(10, w-42))))
+	}
+
+	return lines
+}
+
+func (d *Dashboard) buildFullLogsView(st runner.StageResult, logs []string, w, maxH int) []string {
+	cBold := color.New(color.Bold, color.FgHiWhite)
+	cDim := color.New(color.FgHiBlack)
+
+	var lines []string
+
+	lines = append(lines, cBold.Sprintf(" LOGS: %s (%s) - %d lines", st.Name, st.State, len(logs)))
+	lines = append(lines, cDim.Sprint(" "+strings.Repeat("─", max(4, w-2))))
+
+	slots := max(1, maxH-2)
+	end := max(0, len(logs)-d.logScroll)
+	start := max(0, end-slots)
+
+	for _, l := range logs[start:end] {
+		lines = append(lines, " "+truncate(sanitizeLine(l), max(8, w-2)))
+	}
+
+	if len(logs) == 0 {
+		lines = append(lines, cDim.Sprint(" (no logs captured yet)"))
 	}
 
 	return lines
@@ -698,9 +990,9 @@ func (p *PlainReporter) HandleEvent(ev runner.Event) {
 			return
 		}
 
-		dur := fmt.Sprintf("%.1fs", ev.Result.DurationSecs)
+		dur := formatDuration(time.Duration(ev.Result.DurationSecs * float64(time.Second)))
 		writeOut(p.out, fmt.Sprintf("[%s] %-24s %-7s (%s) %s\n",
-			ts, ev.Result.Name, ev.Result.State, dur, ev.Result.Reason))
+			ts, ev.Result.Name, ev.Result.State, dur, stageHeadline(*ev.Result)))
 	}
 }
 
@@ -710,36 +1002,237 @@ func RenderSummary(out io.Writer, s *runner.Summary) {
 	var b strings.Builder
 
 	b.WriteString("\n")
-	fmt.Fprintf(&b, "=== Certification Summary: %s ===\n", s.SuiteName)
+	fmt.Fprintf(&b, "=== Single-Node GPU Pre-Certification Summary: %s ===\n", s.SuiteName)
 	fmt.Fprintf(&b, "Run ID:     %s\n", s.RunID)
 	fmt.Fprintf(&b, "Host:       %s\n", s.Hostname)
 	fmt.Fprintf(&b, "Engine:     %s\n", s.Engine)
-	fmt.Fprintf(&b, "GPUs:       %s (%d selected)\n", s.GPUDevices, len(s.GPUs))
+
+	gpuSpec := fmt.Sprintf("%s (%d selected)", s.GPUDevices, len(s.GPUs))
+	if s.GPUType != "" {
+		gpuSpec = fmt.Sprintf("%s, expected=%d, devices=%s (%d selected)", s.GPUType, s.ExpectedGPUs, s.GPUDevices, len(s.GPUs))
+	}
+
+	fmt.Fprintf(&b, "Hardware:   %s\n", gpuSpec)
 	fmt.Fprintf(&b, "Status:     %s\n", colorStatus(s.Status))
 	fmt.Fprintf(&b, "Artifacts:  %s\n\n", s.OutputDir)
-	fmt.Fprintf(&b, "%-26s %-8s %-8s %-26s %s\n", "STAGE", "STATE", "TIME", "REASON", "KEY METRICS")
-	b.WriteString(strings.Repeat("-", 96) + "\n")
+	fmt.Fprintf(&b, "%-24s %-8s %-8s %s\n", "STAGE", "STATE", "TIME", "RESULT")
+	b.WriteString(strings.Repeat("-", 92) + "\n")
 
 	for _, st := range s.Stages {
-		dur := fmt.Sprintf("%.1fs", st.DurationSecs)
-		metrics := compactMetrics(st.Measurements)
-		fmt.Fprintf(&b, "%-26s %-8s %-8s %-26s %s\n",
-			truncate(st.Name, 26),
+		dur := stageDuration(st)
+		fmt.Fprintf(&b, "%-24s %-8s %-8s %s\n",
+			truncate(st.Name, 24),
 			st.State,
 			dur,
-			truncate(st.Reason, 26),
-			metrics,
+			stageHeadline(st),
 		)
 
 		for _, a := range st.Assertions {
 			if !a.Passed {
-				fmt.Fprintf(&b, "   assertion failed: %s (%s): %s\n", a.Name, a.Metric, a.Message)
+				fmt.Fprintf(&b, "   check failed: %s (%s): %s\n", a.Name, a.Metric, a.Message)
 			}
 		}
 	}
 
 	b.WriteString("\n")
 	writeOut(out, b.String())
+}
+
+type formattedMetric struct {
+	label string
+	value string
+}
+
+func formatMeasurements(m map[string]any) []formattedMetric {
+	type spec struct {
+		key   string
+		label string
+		unit  string
+	}
+
+	ordered := []spec{
+		{"gpuArchitecture", "GPU Architecture", ""},
+		{"observedGPUCount", "Observed GPUs", ""},
+		{"coveredGPUCount", "Covered GPUs", ""},
+		{"eccUncorrectableCount", "Uncorrectable ECC", ""},
+		{"testCount", "DCGM Tests Run", ""},
+		{"failedTestCount", "DCGM Failed Tests", ""},
+		{"minAchievedTflops", "Min GEMM Throughput", " TFLOP/s"},
+		{"maxAchievedTflops", "Max GEMM Throughput", " TFLOP/s"},
+		{"failedGPUCount", "Failed GPUs", ""},
+		{"collective", "Collective", ""},
+		{"peakBusBandwidthGBps", "Peak Bus Bandwidth", " GB/s"},
+		{"minimumBusBandwidthGBps", "Min Bus Bandwidth", " GB/s"},
+		{"wrongCount", "Incorrect Values", ""},
+		{"tokensPerSecond", "Training Throughput", " tok/s"},
+		{"nonFiniteGradientCount", "Non-Finite Gradients", ""},
+	}
+
+	seen := make(map[string]bool)
+
+	var out []formattedMetric
+
+	for _, sp := range ordered {
+		if v, ok := m[sp.key]; ok {
+			seen[sp.key] = true
+			out = append(out, formattedMetric{label: sp.label, value: fmt.Sprintf("%v%s", v, sp.unit)})
+		}
+	}
+
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if seen[k] || k == "visibleDevices" || k == "coveredDevices" || k == "scriptResult" || k == "ncclExitCode" {
+			continue
+		}
+
+		out = append(out, formattedMetric{label: k, value: fmt.Sprintf("%v", m[k])})
+	}
+
+	return out
+}
+
+func stageHeadline(st runner.StageResult) string {
+	if st.State == runner.StateFailed || st.State == runner.StateError {
+		return cmp.Or(st.Reason, string(st.State))
+	}
+
+	if st.State == runner.StatePending || st.State == runner.StateSkipped {
+		return cmp.Or(st.Reason, "-")
+	}
+
+	m := st.Measurements
+	switch {
+	case m["peakBusBandwidthGBps"] != nil:
+		return fmt.Sprintf("peak %v GB/s (min %v GB/s, wrong=%v)", m["peakBusBandwidthGBps"], m["minimumBusBandwidthGBps"], m["wrongCount"])
+	case m["minAchievedTflops"] != nil:
+		return fmt.Sprintf("min %v / max %v TFLOP/s (%v failed)", m["minAchievedTflops"], m["maxAchievedTflops"], m["failedGPUCount"])
+	case m["eccUncorrectableCount"] != nil:
+		return fmt.Sprintf("%v GPUs (%v), %v ECC errors", m["observedGPUCount"], m["gpuArchitecture"], m["eccUncorrectableCount"])
+	case m["testCount"] != nil:
+		return fmt.Sprintf("%v DCGM tests passed (%v GPUs)", m["testCount"], m["coveredGPUCount"])
+	default:
+		return cmp.Or(st.Reason, string(st.State))
+	}
+}
+
+func stageDescription(name string) string {
+	switch name {
+	case "gpu-inventory":
+		return "Verifies visible GPU count, SKU model, driver consistency, and zero uncorrectable ECC errors."
+	case "dcgm-level4":
+		return "Runs NVIDIA DCGM Level 4 stress diagnostics (memory, power, thermal, PCIe, and NVLink)."
+	case "cutlass-gemm":
+		return "Sustained concurrent per-GPU GEMM compute soak checking for thermal/clock throttling."
+	case "nccl-quick-all-reduce":
+		return "Quick intra-node NVLink all-reduce sanity check (8 B to 256 MiB) with data validation."
+	case "nccl-all-reduce":
+		return "Full intra-node NVLink all-reduce bandwidth sweep (8 B to 16 GiB) with correctness check."
+	case "nccl-all-gather":
+		return "Full intra-node NVLink all-gather bandwidth sweep (8 B to 16 GiB)."
+	case "nccl-alltoall":
+		return "Full intra-node NVLink all-to-all (MoE expert-parallel pattern) sweep (8 B to 16 GiB)."
+	case "nccl-loopback":
+		return "Host/PCIe/socket fallback path check with NVLink P2P and shared memory disabled."
+	case "nemotron5-8b":
+		return "End-to-end Nemotron-5 8B training burn-in verifying throughput and finite gradients."
+	default:
+		return ""
+	}
+}
+
+func meaningfulLogLines(logs []string) []string {
+	var out []string
+
+	for _, raw := range logs {
+		s := strings.TrimSpace(sanitizeLine(raw))
+		if s == "" {
+			continue
+		}
+
+		// Skip noisy ctr pull progress trees and wide nccl-tests numeric table rows.
+		if strings.Contains(s, "├──") || strings.Contains(s, "└──") || strings.Contains(s, "+++") || strings.Contains(s, "----") {
+			continue
+		}
+
+		if strings.HasPrefix(s, "#") && (strings.Contains(s, "out-of-place") || strings.Contains(s, "(elements)") || s == "#") {
+			continue
+		}
+
+		// Skip pure numeric nccl-tests data rows (start with byte count + float/uint8)
+		fields := strings.Fields(s)
+		if len(fields) >= 5 && isDigits(fields[0]) && isDigits(fields[1]) {
+			continue
+		}
+
+		out = append(out, s)
+	}
+
+	return out
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func wrapText(s string, maxW int) []string {
+	if maxW <= 8 || len(s) <= maxW {
+		return []string{s}
+	}
+
+	words := strings.Fields(s)
+
+	var lines []string
+
+	var cur strings.Builder
+
+	for _, word := range words {
+		if cur.Len() > 0 && cur.Len()+1+len(word) > maxW {
+			lines = append(lines, cur.String())
+			cur.Reset()
+		}
+
+		if cur.Len() > 0 {
+			cur.WriteByte(' ')
+		}
+
+		cur.WriteString(word)
+	}
+
+	if cur.Len() > 0 {
+		lines = append(lines, cur.String())
+	}
+
+	return lines
+}
+
+func formatDuration(d time.Duration) string {
+	if d < 0 {
+		return "-"
+	}
+
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+
+	d = d.Round(time.Second)
+	h := int(d / time.Hour)
+	m := int((d % time.Hour) / time.Minute)
+	s := int((d % time.Minute) / time.Second)
+
+	if h > 0 {
+		return fmt.Sprintf("%dh%02dm", h, m)
+	}
+
+	return fmt.Sprintf("%dm%02ds", m, s)
 }
 
 func writeBoxLine(b *strings.Builder, s string) {
@@ -765,53 +1258,31 @@ func shortProc(name string) string {
 	return name
 }
 
-func compactMetrics(m map[string]any) string {
-	if len(m) == 0 {
-		return "-"
-	}
-
-	var parts []string
-
-	for _, k := range slices.Sorted(maps.Keys(m)) {
-		if k == "scriptResult" || k == "visibleDevices" || k == "coveredDevices" {
-			continue
-		}
-
-		parts = append(parts, fmt.Sprintf("%s=%v", k, m[k]))
-	}
-
-	if len(parts) == 0 {
-		return "-"
-	}
-
-	return strings.Join(parts, ", ")
-}
-
 func colorStatus(status string) string {
 	switch status {
 	case "Passed":
-		return color.New(color.Bold, color.FgGreen).Sprint(status)
+		return color.New(color.Bold, color.FgGreen).Sprint("PASSED")
 	case "Failed":
-		return color.New(color.Bold, color.FgRed).Sprint(status)
+		return color.New(color.Bold, color.FgRed).Sprint("FAILED")
 	case "Running":
-		return color.New(color.Bold, color.FgCyan).Sprint(status)
+		return color.New(color.Bold, color.FgCyan).Sprint("RUNNING")
 	default:
-		return color.New(color.Bold, color.FgYellow).Sprint(status)
+		return color.New(color.Bold, color.FgYellow).Sprint(strings.ToUpper(status))
 	}
 }
 
 func stateText(st runner.StageState) string {
 	switch st {
 	case runner.StatePassed:
-		return color.New(color.Bold, color.FgGreen).Sprint(string(st))
+		return color.New(color.Bold, color.FgGreen).Sprint("PASSED")
 	case runner.StateFailed:
-		return color.New(color.Bold, color.FgRed).Sprint(string(st))
+		return color.New(color.Bold, color.FgRed).Sprint("FAILED")
 	case runner.StateError:
-		return color.New(color.Bold, color.FgYellow).Sprint(string(st))
+		return color.New(color.Bold, color.FgYellow).Sprint("ERROR")
 	case runner.StateRunning, runner.StatePulling:
-		return color.New(color.Bold, color.FgCyan).Sprint(string(st))
+		return color.New(color.Bold, color.FgCyan).Sprint(strings.ToUpper(string(st)))
 	default:
-		return color.New(color.FgHiBlack).Sprint(string(st))
+		return color.New(color.FgHiBlack).Sprint(strings.ToUpper(string(st)))
 	}
 }
 
@@ -840,11 +1311,11 @@ func isTerminalState(st runner.StageState) bool {
 
 func stageDuration(st runner.StageResult) string {
 	if st.DurationSecs > 0 {
-		return fmt.Sprintf("%.1fs", st.DurationSecs)
+		return formatDuration(time.Duration(st.DurationSecs * float64(time.Second)))
 	}
 
 	if st.StartedAt != nil && !isTerminalState(st.State) {
-		return fmt.Sprintf("%.0fs", time.Since(*st.StartedAt).Seconds())
+		return formatDuration(time.Since(*st.StartedAt))
 	}
 
 	return "-"
@@ -858,21 +1329,30 @@ func hostSummary(inv *host.Inventory) string {
 	return inv.Hostname
 }
 
-func gpuSummary(inv *host.Inventory, devices string) string {
+func gpuSummary(inv *host.Inventory, gpuType, devices string) string {
+	label := gpuType
+	if label == "" || strings.EqualFold(label, "auto") {
+		if inv != nil && len(inv.GPUs) > 0 {
+			label = shortGPUName(inv.GPUs[0].Name)
+		} else {
+			label = "GPU"
+		}
+	}
+
 	if inv == nil || len(inv.GPUs) == 0 {
-		return "0 GPUs"
+		return label
 	}
 
 	sel, err := inv.SelectedGPUs(devices)
 	if err != nil || len(sel) == 0 {
-		return fmt.Sprintf("%dx %s", len(inv.GPUs), shortGPUName(inv.GPUs[0].Name))
+		return fmt.Sprintf("%dx %s", len(inv.GPUs), label)
 	}
 
 	if len(sel) == len(inv.GPUs) {
-		return fmt.Sprintf("%dx %s", len(sel), shortGPUName(sel[0].Name))
+		return fmt.Sprintf("%dx %s", len(sel), label)
 	}
 
-	return fmt.Sprintf("%d/%dx %s [%s]", len(sel), len(inv.GPUs), shortGPUName(sel[0].Name), devices)
+	return fmt.Sprintf("%d/%dx %s [%s]", len(sel), len(inv.GPUs), label, devices)
 }
 
 func shortImage(img string) string {

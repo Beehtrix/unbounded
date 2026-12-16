@@ -44,4 +44,18 @@ func TestParseAndActiveWorkloadGuard(t *testing.T) {
 	if _, err := inv.SelectedGPUs("9"); err == nil {
 		t.Fatalf("expected error for unknown GPU index 9")
 	}
+
+	prof, ok := inv.DetectProfile()
+	if !ok || prof.Type != "gb200" || prof.DefaultGPUs != 4 {
+		t.Fatalf("DetectProfile() = (%+v, %v), want gb200 (4 GPUs)", prof, ok)
+	}
+
+	b200, err := LookupProfile("B200")
+	if err != nil || b200.DefaultGPUs != 8 || b200.ProductRegex != "B200" {
+		t.Fatalf("LookupProfile(B200) = (%+v, %v), want 8 GPUs / B200", b200, err)
+	}
+
+	if _, err := LookupProfile("unknown-sku"); err == nil {
+		t.Fatalf("expected error for unknown GPU profile")
+	}
 }

@@ -1,57 +1,85 @@
-# `certify` - Local GPU Pre-Certification TUI CLI
+# `certify` - Single-Node GPU Pre-Certification TUI CLI
 
-`certify` is a standalone, single-binary TUI CLI for running Unbounded GPU
-pre-certification suites directly on a local or SSH-attached GPU machine without
+`certify` is a standalone, single-binary TUI CLI for **single-node GPU
+pre-certification**. Operators run it directly on a local or SSH-attached GPU
+machine to qualify hardware before admitting the node to a cluster, without
 requiring Kubernetes, CRDs, or Argo Workflows.
 
-All 4 declarative certification suites and 26 verification scripts under
+*(Multi-node cross-host fabric qualification such as `gpu-fabric.yaml` requires
+cluster-level rendezvous orchestration; `certify` focuses strictly on
+single-node GPU pre-certification.)*
+
+All declarative certification suites and 26 verification scripts under
 `deploy/certification/suites/` are embedded via `go:embed`.
 
 ## Build
 
 ```bash
 make certify-build
-# Cross-compile static binary for Linux ARM64 (e.g. Grace Blackwell GB200) or AMD64:
+# Cross-compile static binary for Grace Blackwell ARM64 (GB200/GB300) or x86_64 (B200/H100/H200):
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o bin/certify ./cmd/certify
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o bin/certify ./cmd/certify
 ```
 
-## Usage
+## Quick Start
 
-### Interactive TUI (Local or Over SSH)
+### 1. Interactive TUI (Local or Over SSH)
 
 ```bash
 scp bin/certify user@gpu-node:~/certify
 ssh -t user@gpu-node ./certify
 ```
 
-- **Suite picker:** Navigate embedded suites (`↑`/`↓` or `j`/`k`) with live host
-  GPU inventory (`idle` vs `busy`) and stage preview; press `Enter` to launch.
-- **Live dashboard:** Split-pane progress bar, per-stage status badges &
-  spinners, live measurements, typed assertion scorecard (`✓`/`✗`), and
-  streaming logs/artifacts. After completion, browse stages with `↑`/`↓` before
-  pressing `Enter` or `q` to print the scrollback summary.
+- **Pre-cert launcher:** Pick the single-node suite (`gpu-recurring`,
+  `gpu-burnin`, or `gpu-extended`), cycle **GPU Type** (`t`: `gb200`, `gb300`,
+  `b200`, `h200`, `h100`, etc.), **GPU Count** (`g`: `4`, `8`, `2`, `1`), and
+  **Target Devices** (`d`: `all` or detected idle subset), while viewing the
+  exact equivalent CLI command before launching.
+- **Live dashboard:** Clearly labeled **Single-Node Pre-Cert** header, progress
+  bar, human-readable durations (`30m05s`), plain-English stage descriptions,
+  formatted metrics with units (`76.6 GB/s`, `0 ECC`), assertions (`✓`/`✗`),
+  auto-focus on the first failed stage on completion, plus `s`/`Tab` for a
+  single-screen **Scorecard Overview** and `l` for **Full Raw Logs**.
 
-### Direct, Mirror, and Detached Runs
+### 2. Direct Commands by GPU Type & GPU Count
 
 ```bash
-# List embedded suites or preview resolved images & stages
-certify list
-certify inspect --suite gpu-burnin
+# List supported GPU hardware profiles and default per-node GPU counts
+certify profiles
 
-# Run a quick recurring health check on specific idle GPUs
-certify run --suite gpu-recurring --gpu-devices 0,2,3
+# Pre-certify a 4-GPU NVIDIA GB200 Grace Blackwell node (full burn-in)
+certify run --suite gpu-burnin --gpu-type gb200 --gpus 4
+
+# Quick single-node health check on a 4-GPU GB200 node
+certify run --suite gpu-recurring --gpu-type gb200 --gpus 4
+
+# Pre-certify an 8-GPU NVIDIA B200 or H100 node
+certify run --suite gpu-burnin --gpu-type b200 --gpus 8
+certify run --suite gpu-recurring --gpu-type h100 --gpus 8
 
 # Pull images from a private registry mirror or override a runtime image
-certify run --suite gpu-burnin --registry myacr.azurecr.io/mirror
-certify run --suite gpu-burnin --runtime pytorch=myacr.azurecr.io/pytorch@sha256:...
+certify run --suite gpu-burnin --gpu-type gb200 --gpus 4 --registry myacr.azurecr.io/mirror
+certify run --suite gpu-burnin --gpu-type gb200 --gpus 4 --runtime pytorch=myacr.azurecr.io/pytorch@sha256:...
 
-# Non-interactive / CI / detached SSH burn-in
-certify run --suite gpu-burnin --no-tui --output-dir ./cert-run
-
-# Inspect an active or completed run's scorecard from summary.json
+# Non-interactive / CI / detached SSH burn-in + status check
+certify run --suite gpu-burnin --gpu-type gb200 --gpus 4 --no-tui --output-dir ./cert-run
 certify status ./cert-run
 ```
+
+## Supported Single-Node GPU Profiles (`certify profiles`)
+
+| `--gpu-type` | Default `--gpus` | Host Arch | Interconnect |
+| --- | --- | --- | --- |
+| `gb300` | `4` | `arm64` | NVLink / NVSwitch |
+| `gb200` | `4` | `arm64` | NVLink / NVSwitch |
+| `b300` | `8` | `amd64` | NVLink / NVSwitch |
+| `b200` | `8` | `amd64` | NVLink / NVSwitch |
+| `h200` | `8` | `amd64` | NVLink / NVSwitch |
+| `h100` | `8` | `amd64` | NVLink / NVSwitch |
+| `a100` | `8` | `amd64` | NVLink / NVSwitch |
+| `l40s` | `8` | `amd64` | PCIe |
+| `l40` | `8` | `amd64` | PCIe |
+| `rtxpro6000` | `8` | `amd64` | PCIe |
 
 ## Container Runtime Auto-Detection
 

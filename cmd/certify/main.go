@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Command certify runs Unbounded GPU certification suites directly on a local
-// or SSH-attached GPU machine using docker, podman, nerdctl, or containerd
-// (ctr), with an interactive TUI and zero Kubernetes dependencies.
+// Command certify runs Unbounded single-node GPU pre-certification suites
+// directly on a local or SSH-attached GPU machine using docker, podman,
+// nerdctl, or containerd (ctr), with an interactive TUI and zero Kubernetes
+// dependencies.
 package main
 
 import (
@@ -29,6 +30,7 @@ import (
 
 type runFlags struct {
 	suiteRef     string
+	gpuType      string
 	registry     string
 	runtimes     []string
 	enable       []string
@@ -60,11 +62,19 @@ func newRootCommand() *cobra.Command {
 
 	root := &cobra.Command{
 		Use:   "certify",
-		Short: "Run Unbounded GPU certification suites locally with an interactive TUI",
-		Long: "certify embeds all Unbounded GPU certification suites and scripts in a single\n" +
-			"binary and runs them locally via docker, podman, nerdctl, or containerd (ctr).\n\n" +
-			"Run `certify` with no arguments on a TTY to pick a suite interactively, or use\n" +
-			"`certify run --suite gpu-recurring` for direct / SSH / detached execution.",
+		Short: "Run Unbounded single-node GPU pre-certification suites locally with an interactive TUI",
+		Long: "certify is a standalone single-node GPU pre-certification tool. It embeds all\n" +
+			"Unbounded certification suites and scripts in one binary and runs them locally\n" +
+			"via docker, podman, nerdctl, or containerd (ctr) with zero Kubernetes dependencies.\n\n" +
+			"Examples:\n" +
+			"  # Interactive TUI (configure suite, GPU type, GPU count, and target devices)\n" +
+			"  certify\n\n" +
+			"  # Pre-certify a 4-GPU NVIDIA GB200 node\n" +
+			"  certify run --suite gpu-burnin --gpu-type gb200 --gpus 4\n\n" +
+			"  # Quick health check on an 8-GPU NVIDIA B200 or H100 node\n" +
+			"  certify run --suite gpu-recurring --gpu-type b200 --gpus 8\n\n" +
+			"  # List supported GPU hardware profiles\n" +
+			"  certify profiles",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -76,6 +86,7 @@ func newRootCommand() *cobra.Command {
 	root.AddCommand(
 		newRunCommand(),
 		newListCommand(),
+		newProfilesCommand(),
 		newInspectCommand(),
 		newStatusCommand(),
 	)
@@ -88,8 +99,11 @@ func newRunCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "run",
-		Short: "Run a certification suite locally",
-		Args:  cobra.NoArgs,
+		Short: "Run a single-node GPU pre-certification suite",
+		Example: "  certify run --suite gpu-burnin --gpu-type gb200 --gpus 4\n" +
+			"  certify run --suite gpu-recurring --gpu-type b200 --gpus 8\n" +
+			"  certify run --suite gpu-recurring --gpu-type gb200 --gpus 2 --gpu-devices 2,3 --no-tui",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return executeRun(cmd, &flags, false)
 		},
@@ -101,13 +115,14 @@ func newRunCommand() *cobra.Command {
 }
 
 func bindRunFlags(cmd *cobra.Command, f *runFlags) {
-	cmd.Flags().StringVarP(&f.suiteRef, "suite", "s", "", "Embedded suite name (e.g. gpu-recurring, gpu-burnin) or path to a suite YAML file")
+	cmd.Flags().StringVarP(&f.suiteRef, "suite", "s", "", "Single-node suite name (gpu-recurring, gpu-burnin, gpu-extended) or path to a suite YAML file")
+	cmd.Flags().StringVar(&f.gpuType, "gpu-type", "auto", "GPU SKU profile: auto, gb300, gb200, b300, b200, h200, h100, a100, l40s, l40, rtxpro6000")
+	cmd.Flags().IntVar(&f.gpus, "gpus", 0, "Expected GPU count on this node (e.g. 4 for GB200, 8 for B200/H100; defaults to --gpu-type profile or detected GPUs)")
+	cmd.Flags().StringVar(&f.gpuDevices, "gpu-devices", "all", "GPU devices to test: 'all' or comma-separated indices/UUIDs (e.g. 0,2,3)")
 	cmd.Flags().StringVar(&f.registry, "registry", "", "Rewrite image registry prefix (e.g. myacr.azurecr.io/mirror)")
 	cmd.Flags().StringArrayVar(&f.runtimes, "runtime", nil, "Override runtime image (name=image@sha256:..., repeatable)")
 	cmd.Flags().StringArrayVar(&f.enable, "enable", nil, "Enable optional suite requirements (e.g. certification-storage, repeatable)")
 	cmd.Flags().StringArrayVar(&f.stages, "stage", nil, "Run only specific stage name(s) (comma-separated or repeatable)")
-	cmd.Flags().IntVar(&f.gpus, "gpus", 0, "Override expected GPU count per stage (defaults to detected selected GPUs)")
-	cmd.Flags().StringVar(&f.gpuDevices, "gpu-devices", "all", "GPU devices to test: 'all' or comma-separated indices/UUIDs (e.g. 0,2,3)")
 	cmd.Flags().StringVar(&f.enginePref, "engine", "auto", "Container runtime: auto, docker, podman, nerdctl, or ctr")
 	cmd.Flags().StringVar(&f.ctrNamespace, "containerd-namespace", "k8s.io", "containerd namespace when using --engine=ctr")
 	cmd.Flags().StringVarP(&f.outputDir, "output-dir", "o", "", "Directory to write summary.json, stage logs, and results (default: ./certify-<timestamp>)")
@@ -132,36 +147,72 @@ func executeRun(cmd *cobra.Command, f *runFlags, allowInteractivePick bool) erro
 	}
 
 	useTUI := !f.noTUI && tui.IsTTY(os.Stdin) && tui.IsTTY(os.Stdout)
+	gpusSet := cmd.Flags().Changed("gpus")
 
 	suiteRef := strings.TrimSpace(f.suiteRef)
 	if suiteRef == "" {
 		if allowInteractivePick && useTUI {
-			choices, cErr := buildSuiteChoices()
+			choices, cErr := buildSuiteChoices(true)
 			if cErr != nil {
 				return cErr
 			}
 
-			picked, pErr := tui.SelectSuite(choices, inv, eng.Name(), f.gpuDevices)
+			picked, pErr := tui.ConfigureAndSelect(choices, inv, eng.Name(), tui.LaunchConfig{
+				Suite:      f.suiteRef,
+				GPUType:    f.gpuType,
+				GPUs:       f.gpus,
+				GPUsSet:    gpusSet,
+				GPUDevices: f.gpuDevices,
+			})
 			if pErr != nil {
 				return pErr
 			}
 
-			suiteRef = picked
+			suiteRef = picked.Suite
+			f.gpuType = picked.GPUType
+			f.gpus = picked.GPUs
+			gpusSet = picked.GPUsSet
+			f.gpuDevices = picked.GPUDevices
 		} else {
-			return fmt.Errorf("--suite is required in non-interactive mode (run `certify list` to see embedded suites)")
+			return fmt.Errorf("--suite is required in non-interactive mode (example: `certify run --suite gpu-burnin --gpu-type gb200 --gpus 4`)")
+		}
+	}
+
+	// Resolve GPU hardware profile (--gpu-type) and default GPU count.
+	resolvedType, productRegex, defaultGPUs, err := resolveGPUProfile(f.gpuType, inv)
+	if err != nil {
+		return err
+	}
+
+	effectiveGPUs := f.gpus
+	effectiveGPUsSet := gpusSet
+
+	if !effectiveGPUsSet && defaultGPUs > 0 {
+		effectiveGPUs = defaultGPUs
+		// Only pin EXPECTED_GPU_COUNT to the SKU default when targeting "all" devices;
+		// when targeting a manual subset (e.g. --gpu-devices 2,3), let runner align to selected count.
+		if strings.TrimSpace(f.gpuDevices) == "" || strings.EqualFold(strings.TrimSpace(f.gpuDevices), "all") {
+			effectiveGPUsSet = true
 		}
 	}
 
 	compiled, err := suite.Load(suiteRef, suite.LoadOptions{
-		Registry:    f.registry,
-		Runtimes:    f.runtimes,
-		Enable:      f.enable,
-		GPUs:        f.gpus,
-		GPUsSet:     cmd.Flags().Changed("gpus"),
-		StageFilter: f.stages,
+		Registry:     f.registry,
+		Runtimes:     f.runtimes,
+		Enable:       f.enable,
+		GPUType:      resolvedType,
+		ProductRegex: productRegex,
+		GPUs:         effectiveGPUs,
+		GPUsSet:      effectiveGPUsSet,
+		StageFilter:  f.stages,
 	})
 	if err != nil {
 		return err
+	}
+
+	if !compiled.IsSingleNode() {
+		return fmt.Errorf("suite %q requires %d nodes (multi-node fabric qualification); `certify` is for single-node GPU pre-certification only",
+			compiled.Name, compiled.Participants)
 	}
 
 	// Active-GPU safety guard: never collide with live workloads on selected GPUs
@@ -198,7 +249,7 @@ func executeRun(cmd *cobra.Command, f *runFlags, allowInteractivePick bool) erro
 	var dash *tui.Dashboard
 
 	if useTUI {
-		dash = tui.NewDashboard(compiled, inv, eng.Name(), f.gpuDevices, cancelRun)
+		dash = tui.NewDashboard(compiled, inv, eng.Name(), resolvedType, f.gpuDevices, cancelRun)
 		if startErr := dash.Start(); startErr != nil {
 			useTUI = false
 		} else {
@@ -210,20 +261,23 @@ func executeRun(cmd *cobra.Command, f *runFlags, allowInteractivePick bool) erro
 		rep := tui.NewPlainReporter(cmd.OutOrStdout(), f.verbose)
 		onEvent = rep.HandleEvent
 
-		if _, wErr := fmt.Fprintf(cmd.OutOrStdout(), "Running suite %s (%d stages) on %s via %s (gpu-devices=%s)\n",
-			compiled.Name, len(compiled.Stages), cmp.Or(hostName(inv), "localhost"), eng.Name(), cmp.Or(f.gpuDevices, "all")); wErr != nil {
+		if _, wErr := fmt.Fprintf(cmd.OutOrStdout(), "Single-node GPU pre-certification: suite=%s (%d stages) host=%s gpu-type=%s gpus=%d devices=%s engine=%s\n",
+			compiled.Name, len(compiled.Stages), cmp.Or(hostName(inv), "localhost"),
+			cmp.Or(resolvedType, "auto"), compiled.ExpectedGPUs, cmp.Or(f.gpuDevices, "all"), eng.Name()); wErr != nil {
 			return wErr
 		}
 	}
 
 	summary, runErr := runner.Run(runCtx, runner.Options{
-		Suite:      compiled,
-		Engine:     eng,
-		Inventory:  inv,
-		GPUDevices: f.gpuDevices,
-		OutputDir:  f.outputDir,
-		PullAlways: f.pullAlways,
-		OnEvent:    onEvent,
+		Suite:           compiled,
+		Engine:          eng,
+		Inventory:       inv,
+		GPUType:         resolvedType,
+		ExplicitGPUsSet: effectiveGPUsSet,
+		GPUDevices:      f.gpuDevices,
+		OutputDir:       f.outputDir,
+		PullAlways:      f.pullAlways,
+		OnEvent:         onEvent,
 	})
 
 	if dash != nil {
@@ -248,31 +302,72 @@ func executeRun(cmd *cobra.Command, f *runFlags, allowInteractivePick bool) erro
 	}
 
 	if summary != nil && summary.Status != "Passed" {
-		return fmt.Errorf("certification suite %s finished with status %s (artifacts: %s)",
+		return fmt.Errorf("single-node pre-certification suite %s finished with status %s (artifacts: %s)",
 			summary.SuiteName, summary.Status, summary.OutputDir)
 	}
 
 	return nil
 }
 
+func resolveGPUProfile(rawType string, inv *host.Inventory) (string, string, int, error) {
+	norm := strings.ToLower(strings.TrimSpace(rawType))
+	if norm == "" || norm == "auto" {
+		if p, ok := inv.DetectProfile(); ok {
+			return p.Type, p.ProductRegex, p.DefaultGPUs, nil
+		}
+
+		return "", "", 0, nil
+	}
+
+	p, err := host.LookupProfile(norm)
+	if err != nil {
+		return "", "", 0, err
+	}
+
+	return p.Type, p.ProductRegex, p.DefaultGPUs, nil
+}
+
 func newListCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
-		Short: "List embedded certification suites",
+		Short: "List embedded single-node GPU pre-certification suites",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			choices, err := buildSuiteChoices()
+			choices, err := buildSuiteChoices(true)
 			if err != nil {
 				return err
 			}
 
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-			if _, err := fmt.Fprintln(tw, "SUITE\tSTAGES\tDISPLAY NAME"); err != nil {
+			if _, err := fmt.Fprintln(tw, "SUITE\tSTAGES\tESTIMATE\tDESCRIPTION"); err != nil {
 				return err
 			}
 
 			for _, c := range choices {
-				if _, err := fmt.Fprintf(tw, "%s\t%d\t%s\n", c.Name, len(c.Stages), c.DisplayName); err != nil {
+				if _, err := fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", c.Name, len(c.Stages), c.Estimate, c.Summary); err != nil {
+					return err
+				}
+			}
+
+			return tw.Flush()
+		},
+	}
+}
+
+func newProfilesCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "profiles",
+		Short: "List supported single-node GPU hardware types and default GPU counts",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+			if _, err := fmt.Fprintln(tw, "GPU TYPE\tDEFAULT GPUS\tARCH\tINTERCONNECT\tEXAMPLE COMMAND"); err != nil {
+				return err
+			}
+
+			for _, p := range host.Profiles {
+				ex := fmt.Sprintf("certify run --suite gpu-burnin --gpu-type %s --gpus %d", p.Type, p.DefaultGPUs)
+				if _, err := fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", p.Type, p.DefaultGPUs, p.HostArch, p.Interconnect, ex); err != nil {
 					return err
 				}
 			}
@@ -285,6 +380,7 @@ func newListCommand() *cobra.Command {
 func newInspectCommand() *cobra.Command {
 	var (
 		suiteRef string
+		gpuType  string
 		registry string
 		runtimes []string
 		enable   []string
@@ -294,23 +390,44 @@ func newInspectCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "inspect",
-		Short: "Preview compiled stages, resolved images, and assertions for a suite",
+		Short: "Preview compiled stages, GPU config, and resolved images for a suite",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			resolvedType, productRegex, defaultGPUs, err := resolveGPUProfile(gpuType, nil)
+			if err != nil {
+				return err
+			}
+
+			gpusSet := cmd.Flags().Changed("gpus")
+			effectiveGPUs := gpus
+
+			if !gpusSet && defaultGPUs > 0 {
+				effectiveGPUs = defaultGPUs
+				gpusSet = true
+			}
+
 			compiled, err := suite.Load(suiteRef, suite.LoadOptions{
-				Registry:    registry,
-				Runtimes:    runtimes,
-				Enable:      enable,
-				GPUs:        gpus,
-				GPUsSet:     cmd.Flags().Changed("gpus"),
-				StageFilter: stages,
+				Registry:     registry,
+				Runtimes:     runtimes,
+				Enable:       enable,
+				GPUType:      resolvedType,
+				ProductRegex: productRegex,
+				GPUs:         effectiveGPUs,
+				GPUsSet:      gpusSet,
+				StageFilter:  stages,
 			})
 			if err != nil {
 				return err
 			}
 
+			scope := "single-node"
+			if !compiled.IsSingleNode() {
+				scope = fmt.Sprintf("multi-node (%d participants)", compiled.Participants)
+			}
+
 			out := cmd.OutOrStdout()
-			if _, err := fmt.Fprintf(out, "Suite:  %s (%s)\nSource: %s\n\n", compiled.Name, compiled.DisplayName, compiled.Source); err != nil {
+			if _, err := fmt.Fprintf(out, "Suite:    %s (%s)\nScope:    %s\nGPU Type: %s (expected GPUs: %d)\nSource:   %s\n\n",
+				compiled.Name, compiled.DisplayName, scope, cmp.Or(resolvedType, "auto"), compiled.ExpectedGPUs, compiled.Source); err != nil {
 				return err
 			}
 
@@ -330,11 +447,12 @@ func newInspectCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&suiteRef, "suite", "s", "gpu-recurring", "Embedded suite name or path to a suite YAML file")
+	cmd.Flags().StringVar(&gpuType, "gpu-type", "auto", "GPU SKU profile (e.g. gb200, b200, h100)")
 	cmd.Flags().StringVar(&registry, "registry", "", "Rewrite image registry prefix")
 	cmd.Flags().StringArrayVar(&runtimes, "runtime", nil, "Override runtime image (name=image)")
 	cmd.Flags().StringArrayVar(&enable, "enable", nil, "Enable optional suite requirements")
 	cmd.Flags().StringArrayVar(&stages, "stage", nil, "Filter to specific stage name(s)")
-	cmd.Flags().IntVar(&gpus, "gpus", 0, "Override GPU count")
+	cmd.Flags().IntVar(&gpus, "gpus", 0, "Override expected GPU count")
 
 	return cmd
 }
@@ -342,7 +460,7 @@ func newInspectCommand() *cobra.Command {
 func newStatusCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status <output-dir>",
-		Short: "Display the scorecard for an active or completed certification run",
+		Short: "Display the single-node pre-certification scorecard for an active or completed run",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			summary, err := runner.LoadSummary(args[0])
@@ -357,17 +475,43 @@ func newStatusCommand() *cobra.Command {
 	}
 }
 
-func buildSuiteChoices() ([]tui.SuiteChoice, error) {
+func buildSuiteChoices(singleNodeOnly bool) ([]tui.SuiteChoice, error) {
 	names, err := suites.List()
 	if err != nil {
 		return nil, err
 	}
 
-	choices := make([]tui.SuiteChoice, 0, len(names))
+	// Present single-node suites in practical operator order: quick -> burn-in -> extended.
+	preferredOrder := map[string]int{
+		"gpu-recurring": 1,
+		"gpu-burnin":    2,
+		"gpu-extended":  3,
+		"gpu-fabric":    4,
+	}
 
-	for _, name := range names {
+	ordered := make([]string, len(names))
+	copy(ordered, names)
+
+	for i := range ordered {
+		for j := i + 1; j < len(ordered); j++ {
+			oi := cmp.Or(preferredOrder[ordered[i]], 99)
+			oj := cmp.Or(preferredOrder[ordered[j]], 99)
+
+			if oj < oi {
+				ordered[i], ordered[j] = ordered[j], ordered[i]
+			}
+		}
+	}
+
+	choices := make([]tui.SuiteChoice, 0, len(ordered))
+
+	for _, name := range ordered {
 		compiled, cErr := suite.Load(name, suite.LoadOptions{})
 		if cErr != nil {
+			continue
+		}
+
+		if singleNodeOnly && !compiled.IsSingleNode() {
 			continue
 		}
 
@@ -376,14 +520,30 @@ func buildSuiteChoices() ([]tui.SuiteChoice, error) {
 			stageNames[i] = st.Name
 		}
 
+		est, desc := suiteMetadata(name, compiled.DisplayName)
 		choices = append(choices, tui.SuiteChoice{
 			Name:        name,
 			DisplayName: compiled.DisplayName,
+			Estimate:    est,
+			Summary:     desc,
 			Stages:      stageNames,
 		})
 	}
 
 	return choices, nil
+}
+
+func suiteMetadata(name, fallback string) (string, string) {
+	switch name {
+	case "gpu-recurring":
+		return "~1m", "Quick single-node sanity check: GPU inventory, ECC health, and fast intra-node NCCL all-reduce."
+	case "gpu-burnin":
+		return "~1.5h", "Full single-node pre-certification burn-in: inventory, DCGM Level 4 stress, 30m GEMM soak, and 16 GiB NCCL sweeps."
+	case "gpu-extended":
+		return "~3h", "Extended single-node hardware qualification: preflight, BF16/FP8 GEMM, determinism, nvbandwidth, NCCL, STREAM, FIO, and HBM checks."
+	default:
+		return "-", fallback
+	}
 }
 
 func hostName(inv *host.Inventory) string {
