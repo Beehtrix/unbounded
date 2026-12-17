@@ -506,124 +506,130 @@ def main(ctx):
     observed_memory_kib = int(memories[0])
     if observed_memory_kib < minimum_memory * 1024:
         mismatch.append("host memory")
-    try:
-        links = json.loads(ctx.run(["ip", "-json", "link", "show"]), object_pairs_hook=unique_object)
-    except ValueError as exc:
-        raise Stop("ObservationUnavailable", "invalid ip JSON: " + str(exc)) from exc
-    if not isinstance(links, list) or any(not isinstance(item, dict) for item in links):
-        raise Stop("ObservationUnavailable", "NIC inventory must be a JSON array")
-    if any(not isinstance(item.get("ifname"), str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", item["ifname"])
-           or item["ifname"] in (".", "..") for item in links):
-        raise Stop("ObservationUnavailable", "ip JSON NIC name unavailable")
-    observed_names = [item["ifname"] for item in links]
-    net_root = sysfs / "class/net"
-    if len(set(observed_names)) != len(observed_names) or not net_root.is_dir():
-        raise Stop("ObservationUnavailable", "duplicate NICs or missing sysfs NIC inventory")
-    sysfs_physical = set()
-    for path in net_root.iterdir():
-        if not path.is_dir():
-            continue
-        try:
-            (path / "device").stat()
-        except FileNotFoundError:
-            continue
-        sysfs_physical.add(path.name)
-    if sysfs_physical - set(observed_names):
-        raise Stop("ObservationUnavailable", "ip JSON omits physical NICs visible in declared sysfs view")
     physical = {}
-    for item in links:
-        if item["ifname"] not in sysfs_physical:
-            continue
-        if (not isinstance(item.get("operstate"), str) or not item["operstate"].strip()
-                or type(item.get("mtu")) is not int or item["mtu"] <= 0):
-            raise Stop("ObservationUnavailable", "ip JSON NIC state/MTU unavailable: " + item["ifname"])
-        physical[item["ifname"]] = item
-    if set(physical) != {item["name"] for item in expected["nics"]}:
-        mismatch.append("physical NIC inventory")
-    for nic in expected["nics"]:
-        if nic["name"] not in physical:
-            continue
-        actual = physical[nic["name"]]
-        if actual["operstate"] != nic["state"] or actual["mtu"] < nic["mtu_min"]:
-            mismatch.append("NIC state/MTU: " + nic["name"])
-        policy = nic_policies[nic["name"]]
-        observation, recognized = observe_speed(sysfs / "class/net" / nic["name"] / "speed", nic["name"])
-        evidence_hash = hashlib.sha256(json.dumps(observation, sort_keys=True, separators=(",", ":"),
-                                                ensure_ascii=True).encode()).hexdigest()
-        record = {"nic": nic["name"], "state": actual["operstate"], "mtu": actual["mtu"],
-                  "speed_policy": policy["kind"], "speed_observation": observation,
-                  "evidence_sha256": evidence_hash, "speed_evaluation": "not_evaluated"}
-        if policy["kind"] == "inventory_only":
-            record.update(reason=policy["reason"], approval_reference=policy["approval_reference"])
-        elif policy["kind"] == "unavailable":
-            record["approved_unavailability_class"] = policy["approved_unavailability_class"]
-        if not recognized:
-            ctx.notes.append(json.dumps(record, sort_keys=True))
-            raise Stop("ObservationUnavailable", "NIC speed has unapproved error or unknown format: " + nic["name"])
-        if policy["kind"] == "minimum":
-            if observation["status"] != "numeric":
+    if expected["nics"]:
+        try:
+            links = json.loads(ctx.run(["ip", "-json", "link", "show"]), object_pairs_hook=unique_object)
+        except ValueError as exc:
+            raise Stop("ObservationUnavailable", "invalid ip JSON: " + str(exc)) from exc
+        if not isinstance(links, list) or any(not isinstance(item, dict) for item in links):
+            raise Stop("ObservationUnavailable", "NIC inventory must be a JSON array")
+        if any(not isinstance(item.get("ifname"), str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", item["ifname"])
+               or item["ifname"] in (".", "..") for item in links):
+            raise Stop("ObservationUnavailable", "ip JSON NIC name unavailable")
+        observed_names = [item["ifname"] for item in links]
+        net_root = sysfs / "class/net"
+        if len(set(observed_names)) != len(observed_names) or not net_root.is_dir():
+            raise Stop("ObservationUnavailable", "duplicate NICs or missing sysfs NIC inventory")
+        sysfs_physical = set()
+        for path in net_root.iterdir():
+            if not path.is_dir():
+                continue
+            try:
+                (path / "device").stat()
+            except FileNotFoundError:
+                continue
+            sysfs_physical.add(path.name)
+        if sysfs_physical - set(observed_names):
+            raise Stop("ObservationUnavailable", "ip JSON omits physical NICs visible in declared sysfs view")
+        physical = {}
+        for item in links:
+            if item["ifname"] not in sysfs_physical:
+                continue
+            if (not isinstance(item.get("operstate"), str) or not item["operstate"].strip()
+                    or type(item.get("mtu")) is not int or item["mtu"] <= 0):
+                raise Stop("ObservationUnavailable", "ip JSON NIC state/MTU unavailable: " + item["ifname"])
+            physical[item["ifname"]] = item
+        if set(physical) != {item["name"] for item in expected["nics"]}:
+            mismatch.append("physical NIC inventory")
+        for nic in expected["nics"]:
+            if nic["name"] not in physical:
+                continue
+            actual = physical[nic["name"]]
+            if actual["operstate"] != nic["state"] or actual["mtu"] < nic["mtu_min"]:
+                mismatch.append("NIC state/MTU: " + nic["name"])
+            policy = nic_policies[nic["name"]]
+            observation, recognized = observe_speed(sysfs / "class/net" / nic["name"] / "speed", nic["name"])
+            evidence_hash = hashlib.sha256(json.dumps(observation, sort_keys=True, separators=(",", ":"),
+                                                    ensure_ascii=True).encode()).hexdigest()
+            record = {"nic": nic["name"], "state": actual["operstate"], "mtu": actual["mtu"],
+                      "speed_policy": policy["kind"], "speed_observation": observation,
+                      "evidence_sha256": evidence_hash, "speed_evaluation": "not_evaluated"}
+            if policy["kind"] == "inventory_only":
+                record.update(reason=policy["reason"], approval_reference=policy["approval_reference"])
+            elif policy["kind"] == "unavailable":
+                record["approved_unavailability_class"] = policy["approved_unavailability_class"]
+            if not recognized:
                 ctx.notes.append(json.dumps(record, sort_keys=True))
-                raise Stop("ObservationUnavailable", "numeric NIC speed unavailable: " + nic["name"])
-            record["min_mbps"] = policy["min_mbps"]
-            record["speed_evaluation"] = "minimum_met" if observation["mbps"] >= policy["min_mbps"] else "below_minimum"
-            if observation["mbps"] < policy["min_mbps"]:
-                mismatch.append("NIC speed below minimum: " + nic["name"])
-        elif policy["kind"] == "unavailable":
-            matched = (observation["status"] == "unavailable"
-                       and "errno:" + observation["errno"] == policy["approved_unavailability_class"]
-                       and evidence_hash == policy["evidence_sha256"])
-            record["speed_evaluation"] = "unavailability_matched" if matched else "unavailability_mismatch"
-            if not matched:
-                mismatch.append("NIC approved unavailability mismatch: " + nic["name"])
-        ctx.notes.append(json.dumps(record, sort_keys=True))
-    fabric_root = sysfs / "class/infiniband"
-    if not fabric_root.is_dir():
-        raise Stop("ObservationUnavailable", "fabric sysfs inventory is missing")
-    actual_ports = {f"{path.parent.parent.name}:{path.name}": path for path in fabric_root.glob("*/ports/*")}
-    if set(actual_ports) != {f"{item['device']}:{item['port']}" for item in expected["fabric"]}:
-        mismatch.append("fabric port inventory")
-    for port in expected["fabric"]:
-        name = f"{port['device']}:{port['port']}"
-        if name not in actual_ports:
-            continue
-        directory = actual_ports[name]
-        state, physical_state, layer, rate = ((directory / name).read_text().strip() for name in ("state", "phys_state", "link_layer", "rate"))
-        if not state or not physical_state or layer not in ("InfiniBand", "Ethernet"):
-            raise Stop("ObservationUnavailable", "fabric state/physical state/link_layer unavailable: " + name)
-        rate_match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s+Gb/sec(?:\s+\([^\n]*\))?", rate)
-        if not rate_match:
-            raise Stop("ObservationUnavailable", "fabric rate unavailable: " + name)
-        if (state.split(":")[-1].strip() != port["state"] or physical_state.split(":")[-1].strip() != port["physical_state"]
-                or layer != port["link_layer"] or float(rate_match[1]) < port["rate_min_gbps"]):
-            mismatch.append("fabric state/layer/rate: " + name)
-    try:
-        block = json.loads(ctx.run(["lsblk", "--json", "--bytes", "--nodeps", "--output", "NAME,TYPE,SIZE,MODEL,TRAN,ROTA"]),
-                           object_pairs_hook=unique_object)
-    except ValueError as exc:
-        raise Stop("ObservationUnavailable", "invalid lsblk JSON: " + str(exc)) from exc
-    if not isinstance(block, dict) or "blockdevices" not in block:
-        raise Stop("ObservationUnavailable", "lsblk blockdevices observation missing")
-    devices = block["blockdevices"]
-    if not isinstance(devices, list) or any(not isinstance(item, dict) for item in devices):
-        raise Stop("ObservationUnavailable", "block-device inventory must be a JSON array")
-    device_names = [identifier(item["name"], "observed block device") for item in devices]
-    if len(set(device_names)) != len(device_names):
-        raise Stop("ObservationUnavailable", "duplicate block-device inventory")
-    nvme = {item["name"]: item for item in devices if re.fullmatch(r"nvme[0-9]+n[0-9]+", item["name"])}
-    if set(nvme) != {item["name"] for item in expected["nvme"]}:
-        mismatch.append("NVMe inventory")
-    for wanted in expected["nvme"]:
-        if wanted["name"] not in nvme:
-            continue
-        actual = nvme[wanted["name"]]
-        if (any(not isinstance(actual.get(key), str) or not actual[key].strip() for key in ("type", "model", "tran"))
-                or type(actual.get("size")) is not int or actual["size"] <= 0
-                or type(actual.get("rota")) not in (bool, int) or actual["rota"] not in (False, True, 0, 1)):
-            raise Stop("ObservationUnavailable", "NVMe fields missing")
-        if (actual["type"] != "disk" or actual["tran"] != "nvme" or actual["rota"] not in (False, 0)
-                or number(actual["size"], "observed NVMe bytes") < wanted["size_min_bytes"]
-                or not re.fullmatch(wanted["model_regex"], actual["model"].strip())):
-            mismatch.append("NVMe model/transport/size: " + wanted["name"])
+                raise Stop("ObservationUnavailable", "NIC speed has unapproved error or unknown format: " + nic["name"])
+            if policy["kind"] == "minimum":
+                if observation["status"] != "numeric":
+                    ctx.notes.append(json.dumps(record, sort_keys=True))
+                    raise Stop("ObservationUnavailable", "numeric NIC speed unavailable: " + nic["name"])
+                record["min_mbps"] = policy["min_mbps"]
+                record["speed_evaluation"] = "minimum_met" if observation["mbps"] >= policy["min_mbps"] else "below_minimum"
+                if observation["mbps"] < policy["min_mbps"]:
+                    mismatch.append("NIC speed below minimum: " + nic["name"])
+            elif policy["kind"] == "unavailable":
+                matched = (observation["status"] == "unavailable"
+                           and "errno:" + observation["errno"] == policy["approved_unavailability_class"]
+                           and evidence_hash == policy["evidence_sha256"])
+                record["speed_evaluation"] = "unavailability_matched" if matched else "unavailability_mismatch"
+                if not matched:
+                    mismatch.append("NIC approved unavailability mismatch: " + nic["name"])
+            ctx.notes.append(json.dumps(record, sort_keys=True))
+    actual_ports = {}
+    if expected["fabric"]:
+        fabric_root = sysfs / "class/infiniband"
+        if not fabric_root.is_dir():
+            raise Stop("ObservationUnavailable", "fabric sysfs inventory is missing")
+        actual_ports = {f"{path.parent.parent.name}:{path.name}": path for path in fabric_root.glob("*/ports/*")}
+        if set(actual_ports) != {f"{item['device']}:{item['port']}" for item in expected["fabric"]}:
+            mismatch.append("fabric port inventory")
+        for port in expected["fabric"]:
+            name = f"{port['device']}:{port['port']}"
+            if name not in actual_ports:
+                continue
+            directory = actual_ports[name]
+            state, physical_state, layer, rate = ((directory / name).read_text().strip() for name in ("state", "phys_state", "link_layer", "rate"))
+            if not state or not physical_state or layer not in ("InfiniBand", "Ethernet"):
+                raise Stop("ObservationUnavailable", "fabric state/physical state/link_layer unavailable: " + name)
+            rate_match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s+Gb/sec(?:\s+\([^\n]*\))?", rate)
+            if not rate_match:
+                raise Stop("ObservationUnavailable", "fabric rate unavailable: " + name)
+            if (state.split(":")[-1].strip() != port["state"] or physical_state.split(":")[-1].strip() != port["physical_state"]
+                    or layer != port["link_layer"] or float(rate_match[1]) < port["rate_min_gbps"]):
+                mismatch.append("fabric state/layer/rate: " + name)
+    nvme = {}
+    if expected["nvme"]:
+        try:
+            block = json.loads(ctx.run(["lsblk", "--json", "--bytes", "--nodeps", "--output", "NAME,TYPE,SIZE,MODEL,TRAN,ROTA"]),
+                               object_pairs_hook=unique_object)
+        except ValueError as exc:
+            raise Stop("ObservationUnavailable", "invalid lsblk JSON: " + str(exc)) from exc
+        if not isinstance(block, dict) or "blockdevices" not in block:
+            raise Stop("ObservationUnavailable", "lsblk blockdevices observation missing")
+        devices = block["blockdevices"]
+        if not isinstance(devices, list) or any(not isinstance(item, dict) for item in devices):
+            raise Stop("ObservationUnavailable", "block-device inventory must be a JSON array")
+        device_names = [identifier(item["name"], "observed block device") for item in devices]
+        if len(set(device_names)) != len(device_names):
+            raise Stop("ObservationUnavailable", "duplicate block-device inventory")
+        nvme = {item["name"]: item for item in devices if re.fullmatch(r"nvme[0-9]+n[0-9]+", item["name"])}
+        if set(nvme) != {item["name"] for item in expected["nvme"]}:
+            mismatch.append("NVMe inventory")
+        for wanted in expected["nvme"]:
+            if wanted["name"] not in nvme:
+                continue
+            actual = nvme[wanted["name"]]
+            if (any(not isinstance(actual.get(key), str) or not actual[key].strip() for key in ("type", "model", "tran"))
+                    or type(actual.get("size")) is not int or actual["size"] <= 0
+                    or type(actual.get("rota")) not in (bool, int) or actual["rota"] not in (False, True, 0, 1)):
+                raise Stop("ObservationUnavailable", "NVMe fields missing")
+            if (actual["type"] != "disk" or actual["tran"] != "nvme" or actual["rota"] not in (False, 0)
+                    or number(actual["size"], "observed NVMe bytes") < wanted["size_min_bytes"]
+                    or not re.fullmatch(wanted["model_regex"], actual["model"].strip())):
+                mismatch.append("NVMe model/transport/size: " + wanted["name"])
     ctx.notes.append(json.dumps({"gpu_count": len(rows), "online_cpus": len(cpus), "numa_nodes": values["NUMA node(s)"],
                                  "memory_kib": observed_memory_kib, "nics": sorted(physical), "fabric_ports": sorted(actual_ports),
                                  "nvme": sorted(nvme)}, sort_keys=True))

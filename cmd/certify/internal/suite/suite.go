@@ -480,12 +480,6 @@ func compileStage(
 	maps.Copy(env, cfg.Env)
 	maps.Copy(env, st.Env)
 
-	if opts.ProductRegex != "" {
-		if _, exists := env["EXPECTED_GPU_PRODUCT_REGEX"]; !exists {
-			env["EXPECTED_GPU_PRODUCT_REGEX"] = opts.ProductRegex
-		}
-	}
-
 	var deps []Dependency
 
 	for _, rawDep := range st.DependsOn {
@@ -523,6 +517,8 @@ func compileStage(
 			Expected: "Pass",
 		}}
 	}
+
+	gpus, assertions = adaptStageForHardware(st, gpus, env, assertions, opts)
 
 	return CompiledStage{
 		Name:        st.Name,

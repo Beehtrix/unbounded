@@ -112,6 +112,7 @@ phases:
       EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
       OBSERVED_GPU_ALLOCATABLE: '8'
       OBSERVED_GPU_CAPACITY: '8'
+      CERTIFICATION_STAGE_NAME: workload
     assertions:
     - name: canonical-script-pass
       metric: scriptResult
@@ -128,6 +129,7 @@ phases:
       EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
       OBSERVED_GPU_ALLOCATABLE: '8'
       OBSERVED_GPU_CAPACITY: '8'
+      CERTIFICATION_STAGE_NAME: workload
     assertions:
     - name: canonical-script-pass
       metric: scriptResult

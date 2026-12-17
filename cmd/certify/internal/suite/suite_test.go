@@ -92,6 +92,83 @@ func TestGPUTypeProfileAndSingleNodeScope(t *testing.T) {
 	}
 }
 
+func TestExtendedSuiteAdaptsCleanlyTo4xGB200(t *testing.T) {
+	t.Parallel()
+
+	ext, err := Load("gpu-extended", LoadOptions{
+		GPUType:      "gb200",
+		ProductRegex: "GB200",
+		GPUs:         4,
+		GPUsSet:      true,
+	})
+	if err != nil {
+		t.Fatalf("Load(gpu-extended, gb200/4) error = %v", err)
+	}
+
+	if len(ext.Stages) != 20 {
+		t.Fatalf("expected 20 non-storage stages, got %d", len(ext.Stages))
+	}
+
+	byName := make(map[string]CompiledStage, len(ext.Stages))
+	for _, st := range ext.Stages {
+		byName[st.Name] = st
+
+		if st.Name == "r16-gpu-one-device" {
+			if st.GPUs != 1 {
+				t.Fatalf("r16-gpu-one-device gpus = %d, want 1", st.GPUs)
+			}
+		} else if st.GPUs != 4 {
+			t.Fatalf("stage %s gpus = %d, want 4", st.Name, st.GPUs)
+		}
+
+		if rx, ok := st.Env["EXPECTED_GPU_PRODUCT_REGEX"]; ok && rx != "GB200" {
+			t.Fatalf("stage %s EXPECTED_GPU_PRODUCT_REGEX = %q, want GB200", st.Name, rx)
+		}
+
+		if cnt, ok := st.Env["EXPECTED_GPU_COUNT"]; ok && cnt != "4" {
+			t.Fatalf("stage %s EXPECTED_GPU_COUNT = %q, want 4", st.Name, cnt)
+		}
+
+		if devs, ok := st.Env["GPU_DEVICES"]; ok && devs != "0,1,2,3" {
+			t.Fatalf("stage %s GPU_DEVICES = %q, want 0,1,2,3", st.Name, devs)
+		}
+
+		if idxs, ok := st.Env["EXPECTED_GPU_INDICES_JSON"]; ok && idxs != "[0,1,2,3]" {
+			t.Fatalf("stage %s EXPECTED_GPU_INDICES_JSON = %q, want [0,1,2,3]", st.Name, idxs)
+		}
+	}
+
+	if got := byName["r13-cpu-stream"].Env["EXPECTED_ONLINE_CPU_COUNT"]; got != "144" {
+		t.Fatalf("r13-cpu-stream EXPECTED_ONLINE_CPU_COUNT = %q, want 144", got)
+	}
+
+	if hw := byName["r01-hardware-preflight"].Env["EXPECTED_HARDWARE_JSON"]; strings.Contains(hw, "^NVIDIA B200$") || !strings.Contains(hw, `"count":4`) || !strings.Contains(hw, `"product_regex":"GB200"`) {
+		t.Fatalf("r01-hardware-preflight EXPECTED_HARDWARE_JSON not adapted to 4x GB200: %s", hw)
+	}
+
+	if links := byName["r06-gpu-health"].Env["HEALTH_LINKS_JSON"]; strings.Contains(links, `"4":`) {
+		t.Fatalf("r06-gpu-health HEALTH_LINKS_JSON still references GPU 4: %s", links)
+	}
+
+	// Verify GPU-count assertion on r21 scaled to [4, 4] while metric-family count on r18 stayed [8, 8].
+	for _, a := range byName["r21-hbm-correctness"].Assertions {
+		if a.Metric == "hbmGpuCount" && (a.Minimum != 4 || a.Maximum != 4) {
+			t.Fatalf("r21 hbmGpuCount assertion = %+v, want [4, 4]", a)
+		}
+	}
+
+	for _, a := range byName["r18-dcgm-telemetry"].Assertions {
+		if a.Metric == "completeMetricFamilies" {
+			minRat, _ := toRat(a.Minimum)
+			maxRat, _ := toRat(a.Maximum)
+
+			if minRat.Num().Int64() != 8 || maxRat.Num().Int64() != 8 {
+				t.Fatalf("r18 completeMetricFamilies should stay [8, 8], got %+v", a)
+			}
+		}
+	}
+}
+
 func TestEvaluateAssertions(t *testing.T) {
 	t.Parallel()
 

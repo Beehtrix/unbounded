@@ -51,8 +51,8 @@ func TestParseAndActiveWorkloadGuard(t *testing.T) {
 	}
 
 	b200, err := LookupProfile("B200")
-	if err != nil || b200.DefaultGPUs != 8 || b200.ProductRegex != "B200" {
-		t.Fatalf("LookupProfile(B200) = (%+v, %v), want 8 GPUs / B200", b200, err)
+	if err != nil || b200.DefaultGPUs != 8 || b200.ProductRegex != ".*B200.*" {
+		t.Fatalf("LookupProfile(B200) = (%+v, %v), want 8 GPUs / .*B200.*", b200, err)
 	}
 
 	if _, err := LookupProfile("unknown-sku"); err == nil {

@@ -336,14 +336,31 @@ func executeStage(
 	maps.Copy(env, st.Env)
 	env["CERTIFICATION_RESULTS_DIR"] = "/results"
 	env["CERTIFICATION_RUN_NAME"] = runID
-	env["CERTIFICATION_STAGE_NAME"] = st.Name
+
+	if _, exists := env["CERTIFICATION_STAGE_NAME"]; !exists {
+		env["CERTIFICATION_STAGE_NAME"] = st.Name
+	}
+
 	env["CERTIFICATION_NODE_NAME"] = hostname
 	env["CERTIFICATION_PARTICIPANT_INDEX"] = "0"
 	env["CERTIFICATION_PARTICIPANT_COUNT"] = "1"
 	env["CERTIFICATION_PARTICIPANT_ROLE"] = "Candidate"
 
 	gpuCount := st.GPUs
-	if !opts.ExplicitGPUsSet && len(selectedGPUs) > 0 && st.GPUs > 0 {
+	stageGPUDevices := cmp.Or(opts.GPUDevices, "all")
+
+	if st.GPUs == 1 {
+		// Single-device stages (e.g. r16-gpu-one-device) must only expose one GPU.
+		if len(selectedGPUs) > 0 {
+			stageGPUDevices = fmt.Sprintf("%d", selectedGPUs[0].Index)
+		} else if !strings.EqualFold(stageGPUDevices, "all") {
+			if first, _, ok := strings.Cut(stageGPUDevices, ","); ok {
+				stageGPUDevices = strings.TrimSpace(first)
+			}
+		} else {
+			stageGPUDevices = "0"
+		}
+	} else if !opts.ExplicitGPUsSet && len(selectedGPUs) > 0 && st.GPUs > 0 {
 		// When --gpus was not explicitly pinned, align expected GPU count with
 		// the selected host GPUs (e.g. 4 GPUs on GB200 or a 2-GPU subset).
 		gpuCount = len(selectedGPUs)
@@ -378,7 +395,7 @@ func executeStage(
 		Env:         env,
 		Mounts:      mounts,
 		GPUs:        gpuCount,
-		GPUDevices:  cmp.Or(opts.GPUDevices, "all"),
+		GPUDevices:  stageGPUDevices,
 		Privileged:  st.Security.Privileged,
 		HostNetwork: st.Security.HostNetwork,
 		IPCLock:     st.Security.IPCLock,
